@@ -5,8 +5,8 @@
   tangents and adjoints and its stage checkpoint.
 * ``M_θ``, :class:`LearnedMoistStep`: the explicit Euler moist child with a pointwise closure,
   ``X⁺ = Y + Δt Σ_f E_f M_f⁻¹ A_f G_θ(I Y)_f`` over the fields ``f = S, Qv, Qc, Qr``, where
-  ``I`` interpolates ``(h, S, Qv, Qc)`` to the broken GLL carrier (``DQ`` of the CG degree,
-  spectral variant: its nodes are the GLL quadrature points of ``dx``), ``G_θ`` is the closure
+  ``I`` interpolates ``(h, S, Qv, Qc)`` to the broken GLL carrier (the CG space broken
+  cellwise: its nodes are the GLL quadrature points of ``dx``), ``G_θ`` is the closure
   of :mod:`.closures`, ``A_f`` assembles carrier values against ``f``'s test functions with the
   model's GLL rule, and ``M_f`` is ``f``'s mass matrix. With the ``analytic`` closure this is
   main's ``Euler(threewayphysics)`` child (checked by the tests). The structure follows
@@ -28,7 +28,7 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
-from firedrake import (Function, FunctionSpace, TestFunction, TrialFunction, assemble, inner, interpolate)
+from firedrake import (BrokenElement, Function, FunctionSpace, TestFunction, TrialFunction, assemble, inner, interpolate)
 
 from ...logger import Logger
 from ...models import get_model
@@ -252,17 +252,16 @@ class CarrierMaps:
     carrier nodes are its quadrature points); ``M_f``: ``f``'s block of the model's mass matrix;
     ``B``: the topography at the carrier nodes.
 
-    ``A[f]`` is built from the interpolation rather than by assembling the mixed bilinear form
-    ``inner(TrialFunction(Vc), TestFunction(V_f)) dx(scheme=GLL)``: with the DG1 spectral test
-    space that assembly gave wrong rows (row sums up to 1 + √3 times ``∫ φ_i``) in the
-    Firedrake release image of 2026-12, while the linear form of main's Euler child is correct.
+    The carrier is the *broken CG* space (GLL nodes). Firedrake's ``DQ`` with
+    ``variant="spectral"`` has Gauss–Legendre nodes, which are not the points of the GLL rule
+    ``dx``; likewise the moisture fields' ``DQ1`` spectral nodes are Gauss points, so they are
+    interpolated, not copied.
     """
 
     def __init__(self, case: DimsweCase, space: FiredrakeSpace):
         m = case.model
         sub = m.get_x_var("carrier_probe")[1]
-        order = m.spaces.order
-        self.Vc = FunctionSpace(m.mesh, "DQ", order, variant="spectral")
+        self.Vc = FunctionSpace(m.mesh, BrokenElement(sub["h"].function_space().ufl_element()))
         self.w = _flat(assemble(TestFunction(self.Vc) * m.spaces.dx))
         self.I, self.A, self._lu = {}, {}, {}
         for f in set(INPUT_FIELDS) | set(MOIST_FIELDS):
