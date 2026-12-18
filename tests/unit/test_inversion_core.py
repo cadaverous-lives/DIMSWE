@@ -42,7 +42,7 @@ def _attractor_state(st, rng, spinup=300):
 def test_core_imports_only_numpy():
     """The core must stay backend-agnostic: numpy, the standard library and itself only."""
     core = pathlib.Path(lsr.__file__).parent
-    allowed = {"numpy", "__future__", "collections", "dataclasses", "typing"}
+    allowed = {"numpy", "__future__", "collections", "dataclasses", "typing", "time"}
     for path in core.glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):
@@ -211,6 +211,37 @@ def test_lsr_sweeps_converge_to_dense_minimiser(rng, block, order):
         lam = lsr.lsr_field_sweep(st, v, c, ref=ref, chat=chat, G=G, Wc=Wc, block=block, lam=lam, order=order)
     np.testing.assert_allclose(v, v_ex, rtol=1e-6, atol=1e-8)
     np.testing.assert_allclose(c, c_ex, rtol=1e-6, atol=1e-8)
+
+
+def test_projection_lsr_converges_to_the_projection_of_the_start(rng):
+    """NOTE_LSR_FILTER.md Lemma 1: re-anchored sweeps (fresh multipliers, ĉ = c) converge to the
+    single projection of (v_b, 0) onto the dynamics in the prior's metric (here the Wiener prior)."""
+    from dimswe.inversion.core.lsr import ProjectionOptions, projection_lsr, wiener_prior
+    N, n, h = 3, 8, 0.1
+    A = np.diag([0.9, 1.0, 1.1])
+    st = LinearStepper(A, np.ones(N), h)
+    vb = rng.standard_normal((n + 1, N))
+    obs = l96.SiteObservations(n, 1.0, N, [np.array([0])] * (n + 1), [vb[j, :1] for j in range(n + 1)])
+    sig_obs, sig_bg, sig_c = np.full(N, 0.1), np.full(N, 0.5), np.full(N, 2.0)
+    prior = wiener_prior(st, obs, sigma_obs=sig_obs, sigma_bg=sig_bg, sigma_c=sig_c)
+    v, c = vb.copy(), np.zeros((n, N))
+    projection_lsr(st, obs, v, c, ProjectionOptions(sweeps=600, block=2, tol=1e-14), prior=prior)   # exact solves: the limit depends on the CG tolerance
+    v_ex, c_ex = _dense_window_solution(st, n, prior.G, vb, np.zeros((n, N)), prior.Wc[0])
+    np.testing.assert_allclose(v, v_ex, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(c, c_ex, rtol=1e-6, atol=1e-8)
+
+
+def test_wiener_prior_masks_components_without_field(rng):
+    from dimswe.inversion.core.lsr import ProjectionOptions, projection_lsr, wiener_prior
+    st = l96.L96Stepper(N=8, h=0.02)
+    x0 = _attractor_state(st, rng)
+    traj = l96.truth_trajectory(st, x0, 8)
+    obs = l96.sparse_observations(traj, every=2, site_stride=2, sigma=0.1, rng=rng)
+    sig_c = np.where(np.arange(8) < 4, 1.0, 0.0)
+    prior = wiener_prior(st, obs, sigma_obs=np.full(8, 0.1), sigma_bg=np.full(8, 1.0), sigma_c=sig_c)
+    v, c = traj + 0.1 * rng.standard_normal(traj.shape), np.zeros((8, 8))
+    projection_lsr(st, obs, v, c, ProjectionOptions(sweeps=2, block=2), prior=prior)
+    assert np.all(c[:, 4:] == 0.0) and np.any(c[:, :4] != 0.0)
 
 
 # --- EM0 on L96 ------------------------------------------------------------------------------------

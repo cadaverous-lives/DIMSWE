@@ -1,6 +1,6 @@
 """Tests of the DIMSWE backend of dimswe.inversion: the learned moist step reproduces main's
 Euler(threewayphysics) child, and every product of the stepper is exact (finite differences,
-transpose identities). A 6×6 order-3 mesh (tests/mtswe-h1.cfg plus the moist child)."""
+transpose identities). A 6×6 order-3 mesh (tests/mtswe-h1-moist.cfg)."""
 
 import numpy as np
 import pytest
@@ -14,13 +14,7 @@ from dimswe.timestepping import get_time_integrator, get_timestepper  # noqa: E4
 
 def moist_parameters():
     """tests/mtswe-h1.cfg with the moist Euler child appended, dt = 100."""
-    p = get_parameters("tests/mtswe-h1.cfg")
-    p["model"]["forcing_terms"] = ["hyperviscosity", "dg1limiter", "threewayphysics"]
-    p["timestepping"]["termlist"] = [["model"], ["hyperviscosity"], ["dg1limiter"], ["threewayphysics"]]
-    p["timestepping"]["timestepper_list"] = ["RK4", "Euler", "SSPRK43", "Euler"]
-    p["timestepping"]["subcycle_list"] = [2, 1, 2, 1]
-    p["timestepping"]["dt"] = 100.0
-    return p
+    return get_parameters("tests/mtswe-h1-moist.cfg")
 
 
 @pytest.fixture(scope="module")

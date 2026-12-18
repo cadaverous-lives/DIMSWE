@@ -1,6 +1,32 @@
 # LSR field inversion and closure training: interface plan
 
-Status: draft, branch `claude/project-thread-pxz52v` (off `main`).
+Branch `claude/project-thread-pxz52v` (off `main`).
+
+## Status
+
+* Built and tested: the numpy core (protocols, projection LSR with red-black(-red) shooting
+  block solves, k-rollout / one-step / field-fit / joint objectives with exact gradients, EM0,
+  L-BFGS, work counting), the L96 reference backend, the DIMSWE backend (LieSplit prefix with
+  main's UFL tangents/adjoints; learned moist Euler child on the broken-GLL carrier, which with
+  the analytical closure reproduces main's `Euler(threewayphysics)` child to round-off; setups
+  A/B/C), and the driver `workflows/fieldinv_train.py` (`--method rollout|em0`).
+* Tests: `tests/unit/test_inversion_{core,closures,firedrake}.py`,
+  `tests/integration/test_fieldinv_train.py` (finite differences, transpose identities, dense
+  solves, the projection limit of NOTE_LSR_FILTER.md Lemma 1).
+* Not yet: `lsr_estep` (GN preconditioner) and joint GN–Krylov; MPI; band-limited field
+  projection (NOTE_LSR_FILTER.md Sec. 9); the pyhommexx backend.
+
+## The E-step prior (from the projection-LSR filter theory)
+
+mlparareal `experiments/lsrtheta/NOTE_LSR_FILTER.md`: converged projection LSR returns the
+field `F = 1/(1 + (w²/W) τ(ω, hλ))` of the background's defect, the Wiener gain for white
+background error of precision `W` and a white field of precision `w_N²`. `core.lsr.wiener_prior`
+sets, per degree of freedom, `W = 1/σ_obs²` on observed values at data times and `1/σ_bg²`
+elsewhere, and `w_N² = 1/σ_c²` per field (`σ_c = 0`: no field). The driver estimates `σ_bg` and
+`σ_c` from the innovations over one data interval and widens the filter (`--widen`, default:
+half-power at the data's Nyquist frequency `π/K`), since a wide filter that lets some noise
+into the field is preferred to losing identifiable signal; the fit then separates the
+state-correlated part.
 
 ## Goal
 
@@ -140,4 +166,4 @@ class Observations(Protocol):            # per point j, linear
 2. Background for E-step 0 [Φ_{θ0} = analytical-physics-free (dry + transport) rollout
    from the first observation, observed values remapped in].
 3. θ0 for EM0 [closure off, i.e. moist child = identity].
-4. `w_N`, `ν`, block length [port the L96 defaults, retune on DIMSWE].
+4. `w_N`, `ν`, block length [Wiener prior above; block = data interval].

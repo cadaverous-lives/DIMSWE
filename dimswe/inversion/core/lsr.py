@@ -126,7 +126,7 @@ def shoot_adjoint(lins: Sequence[Linearisation], R, h):
 def block_shoot(lins: Sequence[Linearisation], defects: Sequence[np.ndarray], G: Sequence[np.ndarray],
                 g: Sequence[np.ndarray], field_mass: Callable[[np.ndarray], np.ndarray], field_diag: np.ndarray,
                 rz: Sequence[np.ndarray], h: float, *, D: Optional[np.ndarray] = None,
-                tol: float = 1e-10, maxiter: int = 500) -> BlockStep:
+                field_mask: Optional[np.ndarray] = None, tol: float = 1e-10, maxiter: int = 500) -> BlockStep:
     """One block's Gauss–Newton step in primal (shooting) form; port of ``_field_block_shoot``.
 
     Unknowns ``z = (p_0, q_0..q_{L-1})``; the other states follow the linearised dynamics
@@ -138,7 +138,8 @@ def block_shoot(lins: Sequence[Linearisation], defects: Sequence[np.ndarray], G:
     CG. ``G`` are diagonal precisions (arrays), ``g`` the state terms' gradients at ``p = 0``
     (including the neighbours' coupling), ``field_mass(q) = W q`` the field prior's Hessian
     with diagonal ``field_diag``, ``rz`` its gradient. ``D``: a diagonal approximation of
-    ``A_k`` for the preconditioner. Multipliers follow from one more adjoint sweep:
+    ``A_k`` for the preconditioner. ``field_mask`` (0/1 per degree of freedom) confines the
+    field to the marked components (CG runs in that subspace). Multipliers follow from one more adjoint sweep:
     ``λ_{L-1} = −(G_L p_L + g_L)``, ``λ_{k-1} = A_kᵀ λ_k − (G_k p_k + g_k)``.
     """
     L = len(lins)
@@ -151,6 +152,8 @@ def block_shoot(lins: Sequence[Linearisation], defects: Sequence[np.ndarray], G:
         Y = shoot_adjoint(lins, G * shoot_forward(lins, Z, h), h)
         for k in range(L):
             Y[k + 1] += field_mass(Z[k + 1])
+        if field_mask is not None:
+            Y[1:] *= field_mask
         return Y
 
     zero = np.zeros((L + 1,) + g.shape[1:])
@@ -165,6 +168,9 @@ def block_shoot(lins: Sequence[Linearisation], defects: Sequence[np.ndarray], G:
     hb2 = h**2 if not forced else 1.0   # forced models: no field gain estimate; plain W + G
     for k in range(L):
         Minv[k + 1] = 1.0 / (field_diag + hb2 * G[k + 1])
+    if field_mask is not None:
+        R[1:] *= field_mask
+        Minv[1:] *= field_mask
 
     sol = pcg(hess, R, Minv, tol=tol, maxiter=maxiter)
     STATS["cg"] += sol.iterations
@@ -196,13 +202,16 @@ def block_colours(n: int, block: int, order: str = "rb") -> List[List[int]]:
 
 
 def lsr_field_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, *, ref: np.ndarray, chat: np.ndarray,
-                    G: Sequence[np.ndarray], Wc: float, block: int, lam: Optional[np.ndarray] = None,
-                    order: str = "rb", tol: float = 1e-10, maxiter: int = 500) -> np.ndarray:
+                    G: Sequence[np.ndarray], Wc, block: int, lam: Optional[np.ndarray] = None,
+                    field_mask: Optional[np.ndarray] = None, order: str = "rb", tol: float = 1e-10,
+                    maxiter: int = 500) -> np.ndarray:
     """One red-black sweep of LSR block solves on the field problem (module docstring).
 
     Updates ``v`` (``(n+1, N)``) and ``c`` (``(n, N)``) in place and returns the multipliers
     ``lam`` (``(n, N)``, dual; pass them back to continue with the same anchors). The field
-    prior is ``W_c ‖·‖²_M`` through ``stepper.space.mass``.
+    prior is ``‖·‖²`` in ``W_c ∘ M`` through ``stepper.space.mass``: ``W_c`` a scalar or one
+    precision per degree of freedom that is constant on each field (``M`` is block diagonal in
+    the fields, so the product stays symmetric). ``field_mask`` confines the field.
     """
     n = c.shape[0]
     h = stepper.h
@@ -219,11 +228,12 @@ def lsr_field_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, *, ref: np.n
         for b in colour:
             s0 = b * block
             _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, D, s0, block, n, h,
-                          tol, maxiter)
+                          tol, maxiter, field_mask)
     return lam
 
 
-def _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, D, s0, L, n, h, tol, maxiter):
+def _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, D, s0, L, n, h, tol, maxiter,
+                  field_mask=None):
     """Linearise one block (steps s0..s0+L-1), solve it, and write its updates back."""
     lins, defects = [], []
     for k in range(L):
@@ -242,7 +252,8 @@ def _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, 
         STATS["steps"] += 1
         STATS["vjp"] += 1
     rz = [Wc * stepper.space.mass(c[s0 + k] - chat[s0 + k]) for k in range(L)]
-    res = block_shoot(lins, defects, Gb, g, field_mass, field_diag, rz, h, D=D, tol=tol, maxiter=maxiter)
+    res = block_shoot(lins, defects, Gb, g, field_mass, field_diag, rz, h, D=D, field_mask=field_mask,
+                      tol=tol, maxiter=maxiter)
     if not (np.all(np.isfinite(res.p)) and np.all(np.isfinite(res.q))):
         STATS["nonfinite_blocks"] += 1
         return
@@ -257,13 +268,13 @@ def _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, 
 
 @dataclass
 class ProjectionOptions:
-    """Projection-LSR settings (names as mlparareal ``em_l96_lib.EStep``).
+    """Projection-LSR iteration settings and the default (scalar) prior.
 
-    ``w``: the field prior's relative weight (``w_N = w h``, ``W_c = w_N² / n``); ``ws``: the
-    proximal weight on observed values; ``nu``: the background weight; ``sweeps``: projection
-    sweeps; ``block``: steps per block (0: the data interval); ``order``: ``"rb"``/``"rbr"``;
-    ``tol``/``maxiter``: the block CG (a loose tolerance changes the limit of projection LSR,
-    see LSRMGinT ``lsr_field!``'s docstring).
+    ``sweeps``: projection sweeps; ``block``: steps per block (0: the data interval);
+    ``order``: ``"rb"``/``"rbr"``; ``tol``/``maxiter``: the block CG (a loose tolerance changes
+    the limit of projection LSR, see LSRMGinT ``lsr_field!``). ``w``, ``ws``, ``nu``: the scalar
+    prior of mlparareal ``em_l96_lib.EStep`` (:func:`scalar_prior`), used when no
+    :class:`ProjectionPrior` is given.
     """
 
     w: float = 3.0
@@ -276,6 +287,67 @@ class ProjectionOptions:
     maxiter: int = 500
 
 
+@dataclass
+class ProjectionPrior:
+    """The metric of projection LSR: state precisions ``G_j`` (diagonal, dual weights per degree of
+    freedom), the field precision ``Wc`` (scalar or per degree of freedom, constant per field)
+    and an optional field mask."""
+
+    G: List[np.ndarray]
+    Wc: object
+    field_mask: Optional[np.ndarray] = None
+
+
+def scalar_prior(stepper: Stepper, obs: Observations, opts: ProjectionOptions) -> ProjectionPrior:
+    """The L96 study's prior: :func:`projection_precisions` and ``W_c = (w h)² / n``."""
+    return ProjectionPrior(projection_precisions(stepper, obs, opts.ws, opts.nu), (opts.w * stepper.h) ** 2 / obs.n)
+
+
+def wiener_prior(stepper: Stepper, obs: Observations, *, sigma_obs: np.ndarray, sigma_bg: np.ndarray,
+                 sigma_c: np.ndarray, nu: float = 0.0) -> ProjectionPrior:
+    """The prior for which converged projection LSR is the Wiener filter of the background defect.
+
+    mlparareal ``experiments/lsrtheta/NOTE_LSR_FILTER.md``: the converged field is the filter
+    ``F = 1 / (1 + (w_N²/W) τ(ω, hλ))`` of the background's defect, which is the Wiener (and
+    MAP) gain when the background error is white with precision ``W`` and the field is white
+    with precision ``w_N²`` (Sec. 6). So, per degree of freedom:
+
+    * ``W = 1/σ_obs²`` on observed values at data times (the noise floor) and ``1/σ_bg²``
+      elsewhere (the background's own error: forecast error between data times and at the
+      unobserved sensors' locations);
+    * ``w_N² = 1/σ_c²``, ``σ_c`` the RMS of the true field per component; ``σ_c = 0`` excludes a
+      component from the field (mask).
+
+    All arrays are per degree of freedom (primal units); ``sigma_obs`` matters only where
+    ``obs.mask(j)`` is 1. Both terms carry the window's time weights (``trapezoid_weights``,
+    ``1/n``) and the lumped mass, as in :func:`projection_precisions`, so only their ratio
+    ``σ_ε² / σ_c²`` matters. Its half-power point ``τ = h²σ_c²/σ_ε²`` sets the temporal
+    bandwidth that passes into the field (see :func:`filter_gain`).
+    """
+    m = stepper.space.mass_diag()
+    wb = trapezoid_weights(obs.n)
+    G = []
+    for j in range(obs.n + 1):
+        mask = obs.mask(j)
+        p = 1.0 / sigma_bg**2
+        if mask is not None:
+            p = np.where(mask > 0, 1.0 / sigma_obs**2, p)
+        G.append(wb[j] * m * (p + nu**2 / sigma_bg**2))
+    has_field = sigma_c > 0
+    Wc = np.where(has_field, 1.0 / np.where(has_field, sigma_c, 1.0) ** 2, 0.0) / obs.n    # w_N² / n
+    return ProjectionPrior(G, Wc, None if has_field.all() else has_field.astype(float))
+
+
+def filter_gain(tau, w2_over_W):
+    """``F = 1/(1 + (w²/W) τ)``: the converged field's share of a defect mode with symbol ``τ``.
+
+    For the additive field (the code's convention) ``τ = |e^{iω} − σ|²``, ``σ = e^{h λ̄}`` the mode's
+    growth factor per step and ``ω = kπ/(n+1)`` its temporal frequency (NOTE_LSR_FILTER.md Sec. 3);
+    near ``σ = 1``, ``τ ≈ (hλ̄)² + ω²`` (a Lorentzian of half-power radius ``√W/w``).
+    """
+    return 1.0 / (1.0 + w2_over_W * np.asarray(tau))
+
+
 def defect_rms(stepper: Stepper, v: np.ndarray, c: np.ndarray) -> float:
     """RMS (mass norm) of the step defects ``v_{j+1} − Φ(v_j) − h c_j``."""
     tot = 0.0
@@ -286,22 +358,21 @@ def defect_rms(stepper: Stepper, v: np.ndarray, c: np.ndarray) -> float:
 
 
 def projection_lsr(stepper: Stepper, obs: Observations, v: np.ndarray, c: np.ndarray,
-                   opts: ProjectionOptions, *, data_interval: int = 1,
+                   opts: ProjectionOptions, *, prior: Optional[ProjectionPrior] = None, data_interval: int = 1,
                    onsweep: Optional[Callable[[int, np.ndarray, np.ndarray], None]] = None):
     """Projection-LSR sweeps from ``(v, c)``, in place; returns the defect RMS per sweep.
 
     Each sweep re-anchors at the current iterate (``ref = v``, ``ĉ = c``, fresh multipliers),
-    so the data enter only through the start (``v`` remapped to the observations): the sweep
-    pulls the trajectory onto the constraint set in the proximal metric.
+    so the data enter only through the start (``v`` remapped to the observations): with exact
+    block solves the sweeps converge to the projection of the start onto the dynamics in the
+    prior's metric (NOTE_LSR_FILTER.md Lemma 1). ``prior`` defaults to :func:`scalar_prior`.
     """
-    n = c.shape[0]
     block = opts.block or data_interval
-    G = projection_precisions(stepper, obs, opts.ws, opts.nu)
-    Wc = (opts.w * stepper.h) ** 2 / n
+    prior = prior or scalar_prior(stepper, obs, opts)
     trace = []
     for s in range(opts.sweeps):
-        lsr_field_sweep(stepper, v, c, ref=v.copy(), chat=c.copy(), G=G, Wc=Wc, block=block,
-                        order=opts.order, tol=opts.tol, maxiter=opts.maxiter)
+        lsr_field_sweep(stepper, v, c, ref=v.copy(), chat=c.copy(), G=prior.G, Wc=prior.Wc, block=block,
+                        field_mask=prior.field_mask, order=opts.order, tol=opts.tol, maxiter=opts.maxiter)
         trace.append(defect_rms(stepper, v, c))
         if onsweep is not None:
             onsweep(s, v, c)

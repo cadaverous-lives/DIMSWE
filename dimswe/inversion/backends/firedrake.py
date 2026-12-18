@@ -354,30 +354,95 @@ class MoistLinearisation:
 # Φ_θ = M_θ ∘ P
 # ---------------------------------------------------------------------------
 
-class SplitStepper:
-    """The :class:`~dimswe.inversion.core.interfaces.Stepper` of DIMSWE with a learned moist child."""
+class PrefixStepper:
+    """``Ψ = P``: the split without its moist child, as a Stepper (no parameters).
 
-    def __init__(self, case: DimsweCase, closure: MoistClosure, theta: Optional[np.ndarray] = None, *, slots=64):
+    The base step of EM0's field inversion: the correction field absorbs the moist physics.
+    """
+
+    def __init__(self, case: DimsweCase, *, space: Optional[FiredrakeSpace] = None, slots=64):
         self.case = case
-        self.space = FiredrakeSpace(case.model)
+        self.space = space or FiredrakeSpace(case.model)
         self.prefix = LieSplitStep(case, self.space, split_children(case.parameters), slots=slots)
-        self.moist = LearnedMoistStep(case, self.space, closure)
         self.h = case.dt
-        self.theta = np.zeros(closure.nparams) if theta is None else np.asarray(theta, float)
+        self.theta = np.zeros(0)
 
     def step(self, v, j):
-        """``Φ_θ(v) = M_θ(P(v))``."""
-        return self.moist.step(self.prefix.step(v, j), self.theta)
+        """``P(v)``."""
+        return self.prefix.step(v, j)
 
     def linearise(self, v, j):
-        """``Φ_θ(v)`` and the composed linearisation."""
-        y, lp = self.prefix.linearise(v, j)
-        out, lm = self.moist.linearise(y, self.theta)
-        return out, ComposedLinearisation(lp, lm)
+        """``P(v)`` and its linearisation."""
+        return self.prefix.linearise(v, j)
 
     def linear_diag(self):
         """No diagonal estimate (identity)."""
         return None
+
+
+class SplitStepper:
+    """The :class:`~dimswe.inversion.core.interfaces.Stepper` of DIMSWE with a learned moist child.
+
+    ``P(v)`` does not depend on ``θ``, so it is cached (``cache`` most recent states): fits that
+    evaluate the same states for many ``θ`` (the M-step, H1) run the Firedrake prefix once per
+    state. ``linearise`` defers ``P``'s linearisation to the first state product, so parameter
+    gradients (``vjp_theta``) never touch the prefix.
+    """
+
+    def __init__(self, case: DimsweCase, closure: MoistClosure, theta: Optional[np.ndarray] = None, *, slots=64,
+                 cache: int = 256, space: Optional[FiredrakeSpace] = None):
+        self.case = case
+        self.space = space or FiredrakeSpace(case.model)
+        self.prefix = LieSplitStep(case, self.space, split_children(case.parameters), slots=slots)
+        self.moist = LearnedMoistStep(case, self.space, closure)
+        self.h = case.dt
+        self.theta = np.zeros(closure.nparams) if theta is None else np.asarray(theta, float)
+        self._cache: Dict[tuple, np.ndarray] = {}
+        self._cache_size = cache
+
+    def _prefix(self, v, j):
+        """``P(v)``, cached by ``(j, v)``."""
+        key = (j, v.tobytes())
+        y = self._cache.pop(key, None)
+        if y is None:
+            y = self.prefix.step(v, j)
+        self._cache[key] = y                     # most recent last
+        if len(self._cache) > self._cache_size:
+            self._cache.pop(next(iter(self._cache)))
+        return y
+
+    def step(self, v, j):
+        """``Φ_θ(v) = M_θ(P(v))``."""
+        return self.moist.step(self._prefix(v, j), self.theta)
+
+    def linearise(self, v, j):
+        """``Φ_θ(v)`` and the composed linearisation (``P``'s part on demand)."""
+        out, lm = self.moist.linearise(self._prefix(v, j), self.theta)
+        return out, ComposedLinearisation(LazyLinearisation(self.prefix, v.copy(), j), lm)
+
+    def linear_diag(self):
+        """No diagonal estimate (identity)."""
+        return None
+
+
+class LazyLinearisation:
+    """A linearisation of ``owner`` at ``(x, j)`` built on the first product."""
+
+    def __init__(self, owner, x, j):
+        self.owner, self.x, self.j, self._lin = owner, x, j, None
+
+    def _get(self):
+        if self._lin is None:
+            self._lin = self.owner.linearise(self.x, self.j)[1]
+        return self._lin
+
+    def jvp(self, dx):
+        """The owner's tangent."""
+        return self._get().jvp(dx)
+
+    def vjp(self, lam):
+        """The owner's adjoint."""
+        return self._get().vjp(lam)
 
 
 class ComposedLinearisation:

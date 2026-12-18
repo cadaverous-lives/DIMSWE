@@ -19,7 +19,7 @@ from typing import Callable, List, Optional
 import numpy as np
 
 from .interfaces import Observations, Stepper, observed
-from .lsr import ProjectionOptions, projection_lsr
+from .lsr import ProjectionOptions, ProjectionPrior, projection_lsr
 from .objectives import data_interval, field_fit_loss, field_targets
 from .optim import LBFGSResult, lbfgs
 
@@ -55,11 +55,14 @@ def remapped_background(psi: Stepper, obs: Observations, x0: np.ndarray) -> np.n
 
 
 def field_inversion(psi: Stepper, obs: Observations, background: np.ndarray, opts: ProjectionOptions,
-                    *, onsweep: Optional[Callable] = None):
-    """E-step 0: projection LSR with ``Ψ`` from ``background`` and ``c = 0``. Returns ``(v, c, defects)``."""
+                    *, prior: Optional[ProjectionPrior] = None, onsweep: Optional[Callable] = None):
+    """E-step 0: projection LSR with ``Ψ`` from ``background`` and ``c = 0``. Returns ``(v, c, defects)``.
+
+    ``prior``: the metric (default: the scalar prior of ``opts``; see :func:`.lsr.wiener_prior`).
+    """
     v = background.copy()
     c = np.zeros((obs.n, v.shape[1]))
-    trace = projection_lsr(psi, obs, v, c, opts, data_interval=data_interval(obs), onsweep=onsweep)
+    trace = projection_lsr(psi, obs, v, c, opts, prior=prior, data_interval=data_interval(obs), onsweep=onsweep)
     return v, c, trace
 
 
@@ -75,11 +78,11 @@ def fit_to_field(model: Stepper, psi: Stepper, v: np.ndarray, c: np.ndarray, the
 
 def em0(psi: Stepper, model: Stepper, obs: Observations, background: np.ndarray, theta_init: np.ndarray, *,
         estep_opts: ProjectionOptions = ProjectionOptions(), mstep_opts: MStepOptions = MStepOptions(),
-        steps=None) -> EM0Result:
+        prior: Optional[ProjectionPrior] = None, steps=None) -> EM0Result:
     """EM0: :func:`field_inversion` with ``Ψ``, then :func:`fit_to_field` of ``model``.
 
     ``steps`` restricts the fit to a subset of steps (e.g. the training part of the window).
     """
-    v, c, trace = field_inversion(psi, obs, background, estep_opts)
+    v, c, trace = field_inversion(psi, obs, background, estep_opts, prior=prior)
     fit = fit_to_field(model, psi, v, c, theta_init, mstep_opts, steps=steps)
     return EM0Result(v, c, fit.x, trace, fit)
