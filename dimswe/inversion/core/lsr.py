@@ -203,7 +203,8 @@ def block_colours(n: int, block: int, order: str = "rb") -> List[List[int]]:
 
 def lsr_field_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, *, ref: np.ndarray, chat: np.ndarray,
                     G: Sequence[np.ndarray], Wc, block: int, lam: Optional[np.ndarray] = None,
-                    field_mask: Optional[np.ndarray] = None, order: str = "rb", tol: float = 1e-10,
+                    field_mask: Optional[np.ndarray] = None, field_op: Optional[Callable] = None,
+                    field_op_diag: Optional[np.ndarray] = None, order: str = "rb", tol: float = 1e-10,
                     maxiter: int = 500) -> np.ndarray:
     """One red-black sweep of LSR block solves on the field problem (module docstring).
 
@@ -217,12 +218,15 @@ def lsr_field_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, *, ref: np.n
     h = stepper.h
     space = stepper.space
     lam = np.zeros_like(c) if lam is None else lam
-    field_diag = Wc * space.mass_diag()
     D = stepper.linear_diag()
     G = np.asarray(G)
+    if field_op is None:
+        field_diag = Wc * space.mass_diag()
 
-    def field_mass(q):
-        return Wc * space.mass(q)
+        def field_mass(q):
+            return Wc * space.mass(q)
+    else:
+        field_mass, field_diag = field_op, field_op_diag
 
     for colour in block_colours(n, block, order):
         for b in colour:
@@ -251,7 +255,7 @@ def _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, 
         g[L] -= lin_end.vjp(lam[s0 + L])
         STATS["steps"] += 1
         STATS["vjp"] += 1
-    rz = [Wc * stepper.space.mass(c[s0 + k] - chat[s0 + k]) for k in range(L)]
+    rz = [field_mass(c[s0 + k] - chat[s0 + k]) for k in range(L)]
     res = block_shoot(lins, defects, Gb, g, field_mass, field_diag, rz, h, D=D, field_mask=field_mask,
                       tol=tol, maxiter=maxiter)
     if not (np.all(np.isfinite(res.p)) and np.all(np.isfinite(res.q))):
@@ -296,6 +300,8 @@ class ProjectionPrior:
     G: List[np.ndarray]
     Wc: object
     field_mask: Optional[np.ndarray] = None
+    field_op: Optional[Callable] = None
+    field_op_diag: Optional[np.ndarray] = None
 
 
 def scalar_prior(stepper: Stepper, obs: Observations, opts: ProjectionOptions) -> ProjectionPrior:
@@ -348,6 +354,49 @@ def filter_gain(tau, w2_over_W):
     return 1.0 / (1.0 + w2_over_W * np.asarray(tau))
 
 
+class DiagonalRate:
+    """``hΛ = log|D|`` from a stepper's diagonal linear part ``D ≈ e^{hλ}`` (LSRMGinT ``linear_rate_weights``)."""
+
+    def __init__(self, stepper: Stepper):
+        D = stepper.linear_diag()
+        if D is None:
+            raise ValueError("the stepper has no diagonal linear part")
+        self.z = np.log(np.abs(D))
+
+    def apply(self, q):
+        """``hΛ q``."""
+        return self.z * q
+
+    def adjoint(self, g):
+        """``(hΛ)ᵀ g``."""
+        return self.z * g
+
+    def diag(self):
+        """``hλ`` per degree of freedom."""
+        return self.z
+
+
+def rate_weighted_field(prior: ProjectionPrior, space, rate, kappa: float) -> ProjectionPrior:
+    """Narrow the filter along λ only: field precision ``W_c (M + κ (hΛ)ᵀ M (hΛ))``.
+
+    In a mode of rate ``λ`` this multiplies ``w²`` by ``1 + κ (hλ)²`` (LSRMGinT ``prior_weights``),
+    so the filter ``F = 1/(1 + (w²/W)(1 + κ z²) τ)`` keeps its width in ``ω`` near ``z = 0`` and
+    shrinks along ``z``. The term is local in time, so projection LSR still converges to a
+    projection (NOTE_LSR_FILTER.md Lemma 1; unlike a time-difference prior, Sec. 9). ``rate``:
+    ``apply(q) = hΛ q`` (primal), ``adjoint(g)`` its transpose (dual), optionally ``diag()``
+    (``hλ`` per degree of freedom, for the preconditioner; otherwise the rate term is left out
+    of the preconditioner). ``W_c`` must be constant per field.
+    """
+    Wc = prior.Wc
+
+    def op(q):
+        return Wc * (space.mass(q) + kappa * rate.adjoint(space.mass(rate.apply(q))))
+
+    m = space.mass_diag()
+    z2 = rate.diag() ** 2 if hasattr(rate, "diag") else 0.0
+    return ProjectionPrior(prior.G, Wc, prior.field_mask, op, Wc * m * (1.0 + kappa * z2))
+
+
 def defect_rms(stepper: Stepper, v: np.ndarray, c: np.ndarray) -> float:
     """RMS (mass norm) of the step defects ``v_{j+1} − Φ(v_j) − h c_j``."""
     tot = 0.0
@@ -372,7 +421,8 @@ def projection_lsr(stepper: Stepper, obs: Observations, v: np.ndarray, c: np.nda
     trace = []
     for s in range(opts.sweeps):
         lsr_field_sweep(stepper, v, c, ref=v.copy(), chat=c.copy(), G=prior.G, Wc=prior.Wc, block=block,
-                        field_mask=prior.field_mask, order=opts.order, tol=opts.tol, maxiter=opts.maxiter)
+                        field_mask=prior.field_mask, field_op=prior.field_op, field_op_diag=prior.field_op_diag,
+                        order=opts.order, tol=opts.tol, maxiter=opts.maxiter)
         trace.append(defect_rms(stepper, v, c))
         if onsweep is not None:
             onsweep(s, v, c)

@@ -26,7 +26,13 @@ elsewhere, and `w_N² = 1/σ_c²` per field (`σ_c = 0`: no field). The driver e
 `σ_c` from the innovations over one data interval and widens the filter (`--widen`, default:
 half-power at the data's Nyquist frequency `π/K`), since a wide filter that lets some noise
 into the field is preferred to losing identifiable signal; the fit then separates the
-state-correlated part.
+state-correlated part. A scalar widening scales the filter's Lorentzian equally in `ω` and `hλ`;
+widening along `λ` passes spatial noise from the stable small-scale tail, which the fit handles
+worse than temporal noise. So with `--narrow-lambda` (default) the field precision becomes
+`W_c (M + κ_λ (hΛ)ᵀ M (hΛ))` (`core.lsr.rate_weighted_field`, LSRMGinT's `prior_weights`),
+with `hΛ` the linearised hyperviscosity child (`backends.firedrake.ChildRate`) and
+`κ_λ = (κ² − 1)/z_W²`, which keeps the `λ` half-power at its Wiener value while `ω` widens.
+It is local in time, so the projection limit (Lemma 1) still holds.
 
 ## Goal
 

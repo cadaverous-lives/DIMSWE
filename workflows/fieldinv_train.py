@@ -29,7 +29,7 @@ from dimswe.inversion.backends import firedrake as fb
 from dimswe.inversion.backends.closures import OUTPUTS, MoistClosure, Normalisation
 from dimswe.inversion.core import objectives
 from dimswe.inversion.core.em import field_inversion, fit_to_field, remapped_background, MStepOptions
-from dimswe.inversion.core.lsr import ProjectionOptions, wiener_prior
+from dimswe.inversion.core.lsr import ProjectionOptions, rate_weighted_field, wiener_prior
 from dimswe.inversion.core.optim import lbfgs
 from dimswe.inversion.core.work import CountingStepper, sweep_time
 from dimswe.parameters import get_parameters
@@ -177,19 +177,27 @@ def train_em0(args, prob, model, theta0):
         # widen the filter (NOTE_LSR_FILTER.md: set wide and let the fit separate the state-correlated
         # signal from the noise): σ_c ← κ σ_c scales the half-power radius by κ; "nyquist" picks κ so
         # that the observed fields' half-power frequency h σ_c/σ_obs reaches the data's π/K
+        omegas = []
+        for f in args.obs_fields.split(","):
+            s = sl[f]
+            sel = (prob["obs"].idx >= s.start) & (prob["obs"].idx < s.stop)
+            if sig_c[s].max() > 0:
+                omegas.append(h * sig_c[s].max() / np.mean(prob["obs"].sigma_dofs[sel]))
         if args.widen == "nyquist":
-            omegas = []
-            for f in args.obs_fields.split(","):
-                s = sl[f]
-                sel = (prob["obs"].idx >= s.start) & (prob["obs"].idx < s.stop)
-                if sig_c[s].max() > 0:
-                    omegas.append(h * sig_c[s].max() / np.mean(prob["obs"].sigma_dofs[sel]))
             kappa = max(1.0, (np.pi / args.obs_every) / max(omegas)) if omegas else 1.0
         else:
             kappa = float(args.widen)
         sig_c = kappa * sig_c
         diag["widen"] = kappa
         prior = wiener_prior(prob["psi"], prob["obs"], sigma_obs=sig_obs, sigma_bg=sig_bg, sigma_c=sig_c, nu=args.nu)
+        # widen along ω only: narrow λ back with W_c(M + κ_λ (hΛ)ᵀM(hΛ)), κ_λ = (κ² − 1)/z_W² keeping
+        # the λ half-power at its Wiener value z_W = h σ_c/σ_obs (before widening)
+        if args.narrow_lambda and kappa > 1.0 and omegas:
+            z_w = max(omegas)
+            kappa_l = (kappa**2 - 1.0) / z_w**2
+            rate = fb.ChildRate(prob["case"], prob["space"], prob["background"].mean(axis=0))
+            prior = rate_weighted_field(prior, prob["space"], rate, kappa_l)
+            diag["kappa_lambda"] = kappa_l
         # half-power bandwidth of the field at the sensors, against the data's Nyquist frequency π/K
         for f in args.obs_fields.split(","):
             s = sl[f]
@@ -297,6 +305,9 @@ def parse_args(argv=None):
     p.add_argument("--widen", default="nyquist",
                    help="Wiener prior: factor κ on σ_c (the filter's half-power radius), or 'nyquist' to widen "
                         "the observed fields' half-power frequency to π/K")
+    p.add_argument("--narrow-lambda", type=int, default=1,
+                   help="with --widen > 1: keep the λ width at the Wiener value (rate-weighted field prior, "
+                        "hyperviscosity as the rate operator), so the filter widens along ω only")
     p.add_argument("--field-fields", default="S,Qv,Qc,Qr", help="fields the correction field may act on")
     p.add_argument("--w", type=float, default=3.0)
     p.add_argument("--ws", type=float, default=10.0)

@@ -108,3 +108,13 @@ def test_learned_step_products(case, setup):
     fdt = (fp - fm) / (2 * et)
     assert np.linalg.norm(jt - fdt) <= 1e-4 * np.linalg.norm(fdt)
     assert lam @ jt == pytest.approx(lin.vjp_theta(lam) @ dth, rel=1e-10)
+
+
+def test_hyperviscosity_rate_is_a_damping_with_exact_transpose(case, stepper):
+    """hΛ = C' − I of the hyperviscosity child: transpose identity, and it damps (qᵀ M hΛ q ≤ 0)."""
+    rng = np.random.default_rng(2)
+    rate = fb.ChildRate(case, stepper.space, case.x0)
+    q, g = _perturbation(stepper, case.x0, rng), rng.standard_normal(case.x0.size)
+    Lq = rate.apply(q)
+    assert g @ Lq == pytest.approx(rate.adjoint(g) @ q, rel=1e-10)
+    assert q @ stepper.space.mass(Lq) <= 1e-12 * abs(q @ stepper.space.mass(q))

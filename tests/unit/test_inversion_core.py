@@ -175,10 +175,11 @@ class LinearStepper:
         return np.diag(self.A).copy()
 
 
-def _dense_window_solution(st, n, G, ref, chat, Wc):
+def _dense_window_solution(st, n, G, ref, chat, Wc, K=None):
     """The exact minimiser of Σ ½‖v_j − ref_j‖²_{G_j} + Σ ½ W_c‖c_j − ĉ_j‖²_M s.t. v_{j+1} = A v_j + h c_j,
     eliminating c_j = (v_{j+1} − A v_j)/h."""
     N, A, h, M = st.space.size, st.A, st.h, np.diag(st.space.m)
+    K = Wc * M if K is None else K
     nv = (n + 1) * N
     H = np.zeros((nv, nv)); b = np.zeros(nv)
     for j in range(n + 1):
@@ -189,7 +190,7 @@ def _dense_window_solution(st, n, G, ref, chat, Wc):
         C = np.zeros((N, nv))
         C[:, j * N:(j + 1) * N] = -A / h
         C[:, (j + 1) * N:(j + 2) * N] = np.eye(N) / h
-        H += Wc * C.T @ M @ C; b += Wc * C.T @ M @ chat[j]
+        H += C.T @ K @ C; b += C.T @ K @ chat[j]
     v = np.linalg.solve(H, b).reshape(n + 1, N)
     c = np.array([(v[j + 1] - A @ v[j]) / h for j in range(n)])
     return v, c
@@ -229,6 +230,31 @@ def test_projection_lsr_converges_to_the_projection_of_the_start(rng):
     v_ex, c_ex = _dense_window_solution(st, n, prior.G, vb, np.zeros((n, N)), prior.Wc[0])
     np.testing.assert_allclose(v, v_ex, rtol=1e-6, atol=1e-8)
     np.testing.assert_allclose(c, c_ex, rtol=1e-6, atol=1e-8)
+
+
+def test_rate_weighted_prior_keeps_the_projection_limit(rng):
+    """The λ-narrowing field precision W_c(M + κ(hΛ)ᵀM(hΛ)) is local in time, so the sweeps still
+    converge to the dense projection with that metric."""
+    from dimswe.inversion.core.lsr import (DiagonalRate, ProjectionOptions, projection_lsr, rate_weighted_field,
+                                           wiener_prior)
+    N, n, h = 3, 8, 0.1
+    A = np.diag([0.5, 0.95, 1.1])
+    st = LinearStepper(A, 0.5 + rng.random(N), h)
+    vb = rng.standard_normal((n + 1, N))
+    obs = l96.SiteObservations(n, 1.0, N, [np.array([0])] * (n + 1), [vb[j, :1] for j in range(n + 1)])
+    base = wiener_prior(st, obs, sigma_obs=np.full(N, 0.1), sigma_bg=np.full(N, 0.5), sigma_c=np.full(N, 2.0))
+    rate = DiagonalRate(st)
+    prior = rate_weighted_field(base, st.space, rate, kappa=5.0)
+    v, c = vb.copy(), np.zeros((n, N))
+    projection_lsr(st, obs, v, c, ProjectionOptions(sweeps=600, block=2, tol=1e-14), prior=prior)
+    M = np.diag(st.space.m)
+    K = base.Wc[0] * (M + 5.0 * np.diag(rate.z) @ M @ np.diag(rate.z))
+    v_ex, c_ex = _dense_window_solution(st, n, base.G, vb, np.zeros((n, N)), None, K=K)
+    np.testing.assert_allclose(c, c_ex, rtol=1e-6, atol=1e-8)
+    # and the stable mode's field shrinks relative to the unweighted prior
+    v0, c0 = vb.copy(), np.zeros((n, N))
+    projection_lsr(st, obs, v0, c0, ProjectionOptions(sweeps=600, block=2, tol=1e-14), prior=base)
+    assert np.linalg.norm(c[:, 0]) < np.linalg.norm(c0[:, 0])
 
 
 def test_wiener_prior_masks_components_without_field(rng):

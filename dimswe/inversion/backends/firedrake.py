@@ -469,6 +469,39 @@ class ComposedLinearisation:
 
 
 # ---------------------------------------------------------------------------
+# the damping-rate operator for λ-weighted field priors
+# ---------------------------------------------------------------------------
+
+class ChildRate:
+    """``hΛ q = (C'(x) − I) q``: one LieSplit child ``C`` (default: hyperviscosity) linearised at ``x``.
+
+    For the hyperviscosity Euler child ``C = I + h L_hv``, ``hΛ = h L_hv``: the damping rate per step
+    of the small scales, the strongly stable tail along which a wide filter would pass spatial
+    noise into the field. Used by :func:`dimswe.inversion.core.lsr.rate_weighted_field`.
+    """
+
+    def __init__(self, case: DimsweCase, space: FiredrakeSpace, x: np.ndarray, term: str = "hyperviscosity"):
+        children = split_children(case.parameters)
+        for i, terms in enumerate(children["termlist"]):
+            terms = terms if isinstance(terms, (list, tuple)) else [terms]
+            if list(terms) == [term]:
+                break
+        else:
+            raise ValueError(f"no LieSplit child [{term}]")
+        one = {k: [v[i]] for k, v in children.items()}
+        self.step = LieSplitStep(case, space, one, slots=1)
+        self.lin = self.step.linearise(x, 0)[1]
+
+    def apply(self, q):
+        """``hΛ q``."""
+        return self.lin.jvp(q) - q
+
+    def adjoint(self, g):
+        """``(hΛ)ᵀ g``."""
+        return self.lin.vjp(g) - g
+
+
+# ---------------------------------------------------------------------------
 # observations: nodal values of some fields
 # ---------------------------------------------------------------------------
 
