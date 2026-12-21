@@ -55,3 +55,15 @@ def test_summary_tables(tmp_path):
     (tmp_path / "cgcap" / "cap5" / "result.json").write_text(json.dumps({"info": {"sweeps": [row]}}))
     text = fieldinv_summary.main([str(tmp_path)])
     assert "| 5 | 1 | 1 | 10 |" in text and (tmp_path / "summary.md").exists()
+
+
+@pytest.mark.integration
+def test_em0_reuses_a_saved_estep(tmp_path):
+    """--method em0 --fields-from fits to the fields of an earlier --method estep run."""
+    common = ["--cfg", "tests/mtswe-h1-moist.cfg", "--nsteps", "4", "--maxit", "2", "--hidden", "8"]
+    es = tmp_path / "estep"
+    fieldinv_train.main(common + ["--method", "estep", "--sweeps", "1", "--cg-maxiter", "5", "--out", str(es)])
+    assert (es / "fields.npz").exists()
+    res = fieldinv_train.main(common + ["--method", "em0", "--setup", "A", "--fields-from", str(es),
+                                        "--out", str(tmp_path / "em0")])
+    assert res["info"]["fields_from"] == str(es) and len(res["info"]["sweeps"]) == 1

@@ -70,6 +70,24 @@ def cgcap_table(root: pathlib.Path) -> str:
             "its field (c).\n\n" + _table(head, rows))
 
 
+def estep_table(root: pathlib.Path) -> str:
+    """The training window's E-steps (one per seed): cost and errors after the last sweep."""
+    rows = []
+    for d in sorted((root / "estep").glob("seed*")):
+        r = _load(d)
+        if r is None:
+            rows.append([d.name, "missing"] + ["-"] * 5)
+            continue
+        last = r["info"]["sweeps"][-1]
+        rows.append([d.name, last["sweep"], last["cg"], _fmt(last["seconds"], ".0f"), _fmt(last["defect_rel"]),
+                     f"{_fmt(last['state_relerr'])} ({_fmt(r['info']['background']['state_relerr'])})",
+                     " / ".join(f"{k} {_fmt(v, '.2f')}" for k, v in last["field_relerr"].items())])
+    if not rows:
+        return ""
+    head = ["E-step", "sweeps", "CG total", "seconds", "defect (rel.)", "state rel. err. (data)", "field rel. err."]
+    return "## E-steps of the training window\n\n" + _table(head, rows)
+
+
 def train_table(root: pathlib.Path) -> str:
     """Per training run: cost and the held-out forecast errors at the window's end."""
     rows = []
@@ -95,7 +113,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("root", type=pathlib.Path)
     args = p.parse_args(argv)
-    text = "\n\n".join(t for t in (reference_table(args.root), cgcap_table(args.root), train_table(args.root)) if t)
+    text = "\n\n".join(t for t in (reference_table(args.root), cgcap_table(args.root), estep_table(args.root),
+                                       train_table(args.root)) if t)
     print(text)
     (args.root / "summary.md").write_text(text + "\n")
     return text

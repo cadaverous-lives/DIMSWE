@@ -309,7 +309,16 @@ def run_estep(args, prob):
 
 def train_em0(args, prob, model, theta0):
     """Field inversion with Ψ, then the closure fitted to the field on the training steps."""
-    v, c, info = run_estep(args, prob)
+    if args.fields_from:
+        # the E-step of an earlier --method estep run on the same problem (it does not depend on the
+        # closure, so one E-step serves every setup)
+        src = pathlib.Path(args.fields_from)
+        with np.load(src / "fields.npz") as z:
+            v, c = z["v"], z["c"]
+        info = json.loads((src / "result.json").read_text())["info"]
+        info["fields_from"] = str(src)
+    else:
+        v, c, info = run_estep(args, prob)
     ntr = int(round(args.train * args.nsteps))
     fit = fit_to_field(model, prob["psi"], v, c, theta0, MStepOptions(args.maxit, args.gtol, args.ftol),
                        steps=range(ntr), callback=_log)
@@ -354,7 +363,8 @@ def main(argv=None):
     t_sweep = sweep_time(psi.inner, prob["traj"][0], args.nsteps)
     t1 = time.perf_counter()
     if args.method == "estep":
-        _, _, info = run_estep(args, prob)
+        v, c, info = run_estep(args, prob)
+        np.savez(out / "fields.npz", v=v, c=c)     # for em0 --fields-from
         result = {"args": vars(args), "info": info, "setup_seconds": t1 - t0,
                   "work": {"sweep_seconds": t_sweep, "psi_counts": dict(psi.counts)}}
         (out / "result.json").write_text(json.dumps(result, indent=1))
@@ -433,6 +443,8 @@ def parse_args(argv=None):
                         "saved to reference.npz")
     p.add_argument("--reference-file", default=None,
                    help="a reference.npz from an earlier run with the same problem options")
+    p.add_argument("--fields-from", default=None,
+                   help="em0: reuse the E-step (fields.npz, result.json) of an estep run in this directory")
     p.add_argument("--reference-maxiter", type=int, default=2000, help="CG iterations of each reference step")
     return p.parse_args(argv)
 
