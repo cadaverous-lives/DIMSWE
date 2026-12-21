@@ -220,20 +220,20 @@ def lsr_field_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, *, ref: np.n
     lam = np.zeros_like(c) if lam is None else lam
     D = stepper.linear_diag()
     G = np.asarray(G)
-    if field_op is None:
-        field_diag = Wc * space.mass_diag()
-
-        def field_mass(q):
-            return Wc * space.mass(q)
-    else:
-        field_mass, field_diag = field_op, field_op_diag
-
+    field_mass, field_diag = _field_metric(space, Wc, field_op, field_op_diag)
     for colour in block_colours(n, block, order):
         for b in colour:
             s0 = b * block
             _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, D, s0, block, n, h,
                           tol, maxiter, field_mask)
     return lam
+
+
+def _field_metric(space, Wc, field_op=None, field_op_diag=None):
+    """The field prior's Hessian ``q ↦ W q`` and its diagonal: ``W_c M`` unless ``field_op`` is given."""
+    if field_op is not None:
+        return field_op, field_op_diag
+    return (lambda q: Wc * space.mass(q)), Wc * space.mass_diag()
 
 
 def _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, D, s0, L, n, h, tol, maxiter,
@@ -426,6 +426,25 @@ def projection_lsr(stepper: Stepper, obs: Observations, v: np.ndarray, c: np.nda
         trace.append(defect_rms(stepper, v, c))
         if onsweep is not None:
             onsweep(s, v, c)
+    return trace
+
+
+def window_projection(stepper: Stepper, v: np.ndarray, c: np.ndarray, prior: ProjectionPrior, *,
+                      iterations: int = 3, tol: float = 1e-12, maxiter: int = 5000):
+    """Reference for projection LSR: re-anchored Gauss–Newton steps on the whole window, in place.
+
+    One block spanning all ``n`` steps, solved to ``tol``: the exact linearised projection of
+    ``(v, c)`` onto the dynamics in the prior's metric. Projection LSR with exact block solves
+    converges to the same projection for linear dynamics (NOTE_LSR_FILTER.md Lemma 1); for
+    nonlinear ones the two agree to the linearisation error. Returns the defect RMS per step.
+    """
+    n = c.shape[0]
+    field_mass, field_diag = _field_metric(stepper.space, prior.Wc, prior.field_op, prior.field_op_diag)
+    G, D, trace = np.asarray(prior.G), stepper.linear_diag(), []
+    for _ in range(iterations):
+        _block_update(stepper, v, c, np.zeros_like(c), v.copy(), c.copy(), G, prior.Wc, field_mass, field_diag,
+                      D, 0, n, n, stepper.h, tol, maxiter, prior.field_mask)
+        trace.append(defect_rms(stepper, v, c))
     return trace
 
 

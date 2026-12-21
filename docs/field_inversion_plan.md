@@ -13,6 +13,15 @@ Branch `claude/project-thread-pxz52v` (off `main`).
 * Tests: `tests/unit/test_inversion_{core,closures,firedrake}.py`,
   `tests/integration/test_fieldinv_train.py` (finite differences, transpose identities, dense
   solves, the projection limit of NOTE_LSR_FILTER.md Lemma 1).
+* LSR check (`--method estep`, `workflows/fieldinv_study.sh`): `core.lsr.window_projection`
+  solves one Gauss–Newton block over the whole window to 1e-12, the limit projection LSR should
+  reach. On the 6×6 grid (2 steps, full observations, 1 % noise) the sweeps with exact block
+  solves reach it to 5e-6 (relative to its move from the background; the nonlinear difference),
+  the relative defect falls ~10× per sweep, and the state error drops from 1.4e-4 (data) to 8.9e-5.
+  Capping the inner CG (`--cg-maxiter`) moves the limit, since every sweep re-anchors at the
+  current iterate: 5 iterations land 2 % (state) / 4 % (field) from the reference with the same
+  state error (8.851e-5 vs 8.850e-5) at a fifth of the CG work; 2 iterations land 9 % / 24 % away
+  (state error 9.1e-5).
 * Not yet: `lsr_estep` (GN preconditioner) and joint GN–Krylov; MPI; band-limited field
   projection (NOTE_LSR_FILTER.md Sec. 9); the pyhommexx backend.
 

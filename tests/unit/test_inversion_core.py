@@ -232,6 +232,21 @@ def test_projection_lsr_converges_to_the_projection_of_the_start(rng):
     np.testing.assert_allclose(c, c_ex, rtol=1e-6, atol=1e-8)
 
 
+def test_window_projection_is_the_dense_projection(rng):
+    """The whole-window reference gives the projection of the start in one Gauss–Newton step (linear)."""
+    from dimswe.inversion.core.lsr import window_projection, wiener_prior
+    N, n, h = 3, 8, 0.1
+    st = LinearStepper(np.diag([0.9, 1.0, 1.1]), 0.5 + rng.random(N), h)
+    vb = rng.standard_normal((n + 1, N))
+    obs = l96.SiteObservations(n, 1.0, N, [np.array([0])] * (n + 1), [vb[j, :1] for j in range(n + 1)])
+    prior = wiener_prior(st, obs, sigma_obs=np.full(N, 0.1), sigma_bg=np.full(N, 0.5), sigma_c=np.full(N, 2.0))
+    v, c = vb.copy(), np.zeros((n, N))
+    window_projection(st, v, c, prior, iterations=1, tol=1e-14)
+    v_ex, c_ex = _dense_window_solution(st, n, prior.G, vb, np.zeros((n, N)), prior.Wc[0])
+    np.testing.assert_allclose(v, v_ex, rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(c, c_ex, rtol=1e-8, atol=1e-10)
+
+
 def test_rate_weighted_prior_keeps_the_projection_limit(rng):
     """The λ-narrowing field precision W_c(M + κ(hΛ)ᵀM(hΛ)) is local in time, so the sweeps still
     converge to the dense projection with that metric."""

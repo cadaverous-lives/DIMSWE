@@ -25,3 +25,33 @@ def test_driver_runs_and_writes_results(tmp_path, method, extra):
         d = res["info"]["defects"]
         assert len(d) == 2 and d[1] < d[0]          # the projection sweeps pull onto the dynamics
     assert (out / "theta.npz").exists()
+
+
+@pytest.mark.integration
+def test_estep_reference_and_capped_inner_solves(tmp_path):
+    """--method estep: the reference is saved and reused, and capped block solves stay near it."""
+    full = ["--cfg", "tests/mtswe-h1-moist.cfg", "--nsteps", "2", "--spinup", "2", "--obs-fields", "all",
+            "--obs-stride", "1", "--obs-every", "1", "--method", "estep"]
+    ref = tmp_path / "ref"
+    fieldinv_train.main(full + ["--out", str(ref), "--sweeps", "0", "--reference", "1",
+                                "--reference-maxiter", "200"])
+    assert (ref / "reference.npz").exists()
+    cap = tmp_path / "cap"
+    res = fieldinv_train.main(full + ["--out", str(cap), "--sweeps", "3", "--cg-maxiter", "5",
+                                      "--reference-file", str(ref / "reference.npz")])
+    sw = res["info"]["sweeps"]
+    assert len(sw) == 3 and sw[-1]["cg"] <= 3 * 2 * 5          # 2 blocks per sweep, 5 iterations each
+    assert sw[-1]["defect_rel"] < sw[0]["defect_rel"]
+    assert sw[-1]["ref_dist_v"] < 0.2                            # near the exact projection
+    assert sw[-1]["state_relerr"] < res["info"]["background"]["state_relerr"]   # the noise is filtered
+
+
+def test_summary_tables(tmp_path):
+    """workflows/fieldinv_summary.py reads the study layout (pure Python)."""
+    from workflows import fieldinv_summary
+    row = {"sweep": 1, "seconds": 1.0, "cg": 10, "defect_rel": 1e-9, "state_relerr": 1e-4,
+           "ref_dist_v": 0.02, "ref_dist_c": 0.04, "field_relerr": {"S": 2.0}}
+    (tmp_path / "cgcap" / "cap5").mkdir(parents=True)
+    (tmp_path / "cgcap" / "cap5" / "result.json").write_text(json.dumps({"info": {"sweeps": [row]}}))
+    text = fieldinv_summary.main([str(tmp_path)])
+    assert "| 5 | 1 | 1 | 10 |" in text and (tmp_path / "summary.md").exists()

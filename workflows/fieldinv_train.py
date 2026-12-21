@@ -9,6 +9,8 @@ child by a closure of setup ``A``, ``B`` or ``C`` (``dimswe.inversion.backends.c
   sensors (L-BFGS on the whole training loss).
 * ``--method em0``: field inversion by projection LSR with the moist-free split ``Ψ`` from the
   remapped background, then the fit of the closure to the inferred field.
+* ``--method estep``: the field inversion alone, with per-sweep errors against the truth and,
+  with ``--reference``, against the whole-window projection.
 
 The first ``--train`` fraction of the window trains; the rest is held out for evaluation:
 forecasts from the truth at the first held-out step, compared field by field with the truth.
@@ -29,7 +31,9 @@ from dimswe.inversion.backends import firedrake as fb
 from dimswe.inversion.backends.closures import OUTPUTS, MoistClosure, Normalisation
 from dimswe.inversion.core import objectives
 from dimswe.inversion.core.em import field_inversion, fit_to_field, remapped_background, MStepOptions
-from dimswe.inversion.core.lsr import ProjectionOptions, rate_weighted_field, wiener_prior
+from dimswe.inversion.core import lsr
+from dimswe.inversion.core.lsr import (ProjectionOptions, rate_weighted_field, scalar_prior, wiener_prior,
+                                       window_projection)
 from dimswe.inversion.core.optim import lbfgs
 from dimswe.inversion.core.work import CountingStepper, sweep_time
 from dimswe.parameters import get_parameters
@@ -59,13 +63,17 @@ def make_problem(args):
     traj = np.array(traj)
 
     rng = np.random.default_rng(args.seed)
+    if args.obs_fields == "all":
+        args.obs_fields = ",".join(space.slices)
     idx = fb.field_dofs(space, args.obs_fields.split(","), args.obs_stride)
-    # noise and weights per observed field: σ_f = noise · std_f, ω = (1/σ_f)², σ = 1
+    # noise and weights per observed field: σ_f = noise · std_f, ω = (1/σ_f)², σ = 1; cloud and rain
+    # water may still be (nearly) absent in the window, so their scale is at least the rain threshold
     sig = np.empty(idx.size)
     for f in args.obs_fields.split(","):
         s = space.slices[f]
         sel = (idx >= s.start) & (idx < s.stop)
-        sig[sel] = args.noise * max(traj[:, s].std(), 1e-30)
+        floor = k.qprecip if f in ("Qc", "Qr") else 1e-30
+        sig[sel] = args.noise * max(traj[:, s].std(), floor)
     noise = sig * rng.standard_normal((args.nsteps + 1, idx.size))
     obs = fb.NodalObservations.from_trajectory(traj, idx, args.obs_every, noise, sigma=1.0)
     obs.w = 1.0 / sig**2
@@ -166,57 +174,136 @@ def prior_scales(args, prob):
     return sig_obs, sig_bg, sig_c
 
 
+def em0_prior(args, prob):
+    """The E-step metric: the Wiener prior from :func:`prior_scales`, widened along ω, or the scalar prior."""
+    if args.prior != "wiener":
+        return None, {}
+    diag = {}
+    sig_obs, sig_bg, sig_c = prior_scales(args, prob)
+    h, sl = prob["case"].dt, prob["space"].slices
+    # widen the filter (NOTE_LSR_FILTER.md: set wide and let the fit separate the state-correlated
+    # signal from the noise): σ_c ← κ σ_c scales the half-power radius by κ; "nyquist" picks κ so
+    # that the observed fields' half-power frequency h σ_c/σ_obs reaches the data's π/K
+    omegas = []
+    for f in args.obs_fields.split(","):
+        s = sl[f]
+        sel = (prob["obs"].idx >= s.start) & (prob["obs"].idx < s.stop)
+        if sig_c[s].max() > 0:
+            omegas.append(h * sig_c[s].max() / np.mean(prob["obs"].sigma_dofs[sel]))
+    if args.widen == "nyquist":
+        kappa = max(1.0, (np.pi / args.obs_every) / max(omegas)) if omegas else 1.0
+    else:
+        kappa = float(args.widen)
+    sig_c = kappa * sig_c
+    diag["widen"] = kappa
+    prior = wiener_prior(prob["psi"], prob["obs"], sigma_obs=sig_obs, sigma_bg=sig_bg, sigma_c=sig_c, nu=args.nu)
+    # widen along ω only: narrow λ back with W_c(M + κ_λ (hΛ)ᵀM(hΛ)), κ_λ = (κ² − 1)/z_W² keeping
+    # the λ half-power at its Wiener value z_W = h σ_c/σ_obs (before widening)
+    if args.narrow_lambda and kappa > 1.0 and omegas:
+        z_w = max(omegas)
+        kappa_l = (kappa**2 - 1.0) / z_w**2
+        rate = fb.ChildRate(prob["case"], prob["space"], prob["background"].mean(axis=0))
+        prior = rate_weighted_field(prior, prob["space"], rate, kappa_l)
+        diag["kappa_lambda"] = kappa_l
+    # half-power bandwidth of the field at the sensors, against the data's Nyquist frequency π/K
+    for f in args.obs_fields.split(","):
+        s = sl[f]
+        sel = (prob["obs"].idx >= s.start) & (prob["obs"].idx < s.stop)
+        if sig_c[s].max() > 0:
+            diag[f] = {"omega_half_power": float(h * sig_c[s].max() / np.mean(prob["obs"].sigma_dofs[sel])),
+                       "nyquist": float(np.pi / args.obs_every)}
+    diag["sigma_c"] = {f: float(sig_c[s].max()) for f, s in sl.items()}
+    diag["sigma_bg"] = {f: float(sig_bg[s].max()) for f, s in sl.items()}
+    print("Wiener prior:", json.dumps(diag), flush=True)
+    return prior, diag
+
+
+def estep_options(args):
+    return ProjectionOptions(w=args.w, ws=args.ws, nu=args.nu, sweeps=args.sweeps, block=args.block,
+                             order=args.order, tol=args.cgtol, maxiter=args.cg_maxiter)
+
+
+class EStepMonitor:
+    """Per-sweep diagnostics of the field inversion against the truth and, optionally, the reference.
+
+    The true field is what the moist child adds to ``Ψ`` on the truth, ``c*_j = (x_{j+1} − Ψ(x_j))/h``;
+    the reference is :func:`window_projection` (the exact linearised projection of the background).
+    Errors are relative, in the mass norm; the reference distance of ``v`` is relative to the
+    reference's move from the background.
+    """
+
+    def __init__(self, prob, field_fields, reference=None):
+        sp, traj, psi, h = prob["space"], prob["traj"], prob["psi"], prob["case"].dt
+        self.prob, self.fields, self.ref = prob, field_fields, reference
+        self.c_true = np.array([(traj[j + 1] - psi.step(traj[j], j)) / h for j in range(traj.shape[0] - 1)])
+        self.rows, self.t0, self.cg0 = [], time.perf_counter(), lsr.STATS["cg"]
+        self.scale = self.norm(traj) / np.sqrt(traj.shape[0])     # RMS state norm, for relative defects
+
+    def norm(self, x, f=None):
+        sp = self.prob["space"]
+        if f is not None:
+            mask = np.zeros(sp.size)
+            mask[sp.slices[f]] = 1.0
+            x = x * mask
+        return float(np.sqrt(sum(xi @ sp.mass(xi) for xi in np.atleast_2d(x))))
+
+    def summary(self, v, c):
+        traj = self.prob["traj"]
+        # a field that is absent from the truth (no rain yet) gets its absolute error
+        row = {"state_relerr": self.norm(v - traj) / self.norm(traj),
+               "field_relerr": {f: self.norm(c - self.c_true, f) / (self.norm(self.c_true, f) or 1.0)
+                                for f in self.fields},
+               "field_norm": {f: self.norm(c, f) for f in self.fields}}
+        if self.ref is not None:
+            vr, cr = self.ref
+            row["ref_dist_v"] = self.norm(v - vr) / max(self.norm(vr - self.prob["background"]), 1e-300)
+            row["ref_dist_c"] = self.norm(c - cr) / max(self.norm(cr), 1e-300)
+        return row
+
+    def __call__(self, s, v, c):
+        row = {"sweep": s + 1, "seconds": time.perf_counter() - self.t0, "cg": lsr.STATS["cg"] - self.cg0,
+               "defect_rel": lsr.defect_rms(self.prob["psi"], v, c) / self.scale, **self.summary(v, c)}
+        self.rows.append(row)
+        print("  E-step", json.dumps(row), flush=True)
+
+
+def run_estep(args, prob):
+    """The field inversion alone (``--method estep``), with :class:`EStepMonitor` diagnostics."""
+    prior, diag = em0_prior(args, prob)
+    fields = args.field_fields.split(",")
+    ref, refinfo = None, {}
+    if args.reference_file:
+        with np.load(args.reference_file) as z:
+            ref = (z["v"], z["c"])
+    elif args.reference:
+        vr, cr = prob["background"].copy(), np.zeros((prob["obs"].n, prob["space"].size))
+        t, cg = time.perf_counter(), lsr.STATS["cg"]
+        refinfo["defects"] = window_projection(prob["psi"], vr, cr, prior or scalar_prior(prob["psi"], prob["obs"],
+                                                                                           estep_options(args)),
+                                               iterations=args.reference, tol=1e-12,
+                                               maxiter=args.reference_maxiter)
+        refinfo.update(seconds=time.perf_counter() - t, cg=lsr.STATS["cg"] - cg)
+        ref = (vr, cr)
+        np.savez(pathlib.Path(args.out) / "reference.npz", v=vr, c=cr)
+    mon = EStepMonitor(prob, fields, ref)
+    if ref is not None:
+        refinfo.update(mon.summary(*ref))
+        print("  reference", json.dumps(refinfo), flush=True)
+    v, c, defects = field_inversion(prob["psi"], prob["obs"], prob["background"], estep_options(args),
+                                    prior=prior, onsweep=mon)
+    return v, c, {"defects": defects, "sweeps": mon.rows, "reference": refinfo, "prior": diag,
+                  "background": mon.summary(prob["background"], np.zeros_like(c))}
+
+
 def train_em0(args, prob, model, theta0):
     """Field inversion with Ψ, then the closure fitted to the field on the training steps."""
-    opts = ProjectionOptions(w=args.w, ws=args.ws, nu=args.nu, sweeps=args.sweeps, block=args.block,
-                             order=args.order, tol=args.cgtol)
-    prior, diag = None, {}
-    if args.prior == "wiener":
-        sig_obs, sig_bg, sig_c = prior_scales(args, prob)
-        h, sl = prob["case"].dt, prob["space"].slices
-        # widen the filter (NOTE_LSR_FILTER.md: set wide and let the fit separate the state-correlated
-        # signal from the noise): σ_c ← κ σ_c scales the half-power radius by κ; "nyquist" picks κ so
-        # that the observed fields' half-power frequency h σ_c/σ_obs reaches the data's π/K
-        omegas = []
-        for f in args.obs_fields.split(","):
-            s = sl[f]
-            sel = (prob["obs"].idx >= s.start) & (prob["obs"].idx < s.stop)
-            if sig_c[s].max() > 0:
-                omegas.append(h * sig_c[s].max() / np.mean(prob["obs"].sigma_dofs[sel]))
-        if args.widen == "nyquist":
-            kappa = max(1.0, (np.pi / args.obs_every) / max(omegas)) if omegas else 1.0
-        else:
-            kappa = float(args.widen)
-        sig_c = kappa * sig_c
-        diag["widen"] = kappa
-        prior = wiener_prior(prob["psi"], prob["obs"], sigma_obs=sig_obs, sigma_bg=sig_bg, sigma_c=sig_c, nu=args.nu)
-        # widen along ω only: narrow λ back with W_c(M + κ_λ (hΛ)ᵀM(hΛ)), κ_λ = (κ² − 1)/z_W² keeping
-        # the λ half-power at its Wiener value z_W = h σ_c/σ_obs (before widening)
-        if args.narrow_lambda and kappa > 1.0 and omegas:
-            z_w = max(omegas)
-            kappa_l = (kappa**2 - 1.0) / z_w**2
-            rate = fb.ChildRate(prob["case"], prob["space"], prob["background"].mean(axis=0))
-            prior = rate_weighted_field(prior, prob["space"], rate, kappa_l)
-            diag["kappa_lambda"] = kappa_l
-        # half-power bandwidth of the field at the sensors, against the data's Nyquist frequency π/K
-        for f in args.obs_fields.split(","):
-            s = sl[f]
-            sel = (prob["obs"].idx >= s.start) & (prob["obs"].idx < s.stop)
-            if sig_c[s].max() > 0:
-                diag[f] = {"omega_half_power": float(h * sig_c[s].max() / np.mean(prob["obs"].sigma_dofs[sel])),
-                           "nyquist": float(np.pi / args.obs_every)}
-        diag["sigma_c"] = {f: float(sig_c[s].max()) for f, s in sl.items()}
-        diag["sigma_bg"] = {f: float(sig_bg[s].max()) for f, s in sl.items()}
-        print("Wiener prior:", json.dumps(diag), flush=True)
-    v, c, defects = field_inversion(prob["psi"], prob["obs"], prob["background"], opts, prior=prior,
-                                    onsweep=lambda s, v, c: print(f"  E-step sweep {s + 1}", flush=True))
+    v, c, info = run_estep(args, prob)
     ntr = int(round(args.train * args.nsteps))
     fit = fit_to_field(model, prob["psi"], v, c, theta0, MStepOptions(args.maxit, args.gtol, args.ftol),
                        steps=range(ntr), callback=_log)
-    staterr = float(np.linalg.norm(v - prob["traj"]) / np.linalg.norm(prob["traj"]))
-    bgerr = float(np.linalg.norm(prob["background"] - prob["traj"]) / np.linalg.norm(prob["traj"]))
-    return fit.x, {"defects": defects, "state_relerr": staterr, "background_relerr": bgerr, "prior": diag,
-                   "fit_loss": fit.f, "iterations": len(fit.trace) - 1, "message": fit.message}
+    info.update(state_relerr=info["sweeps"][-1]["state_relerr"], fit_loss=fit.f,
+                iterations=len(fit.trace) - 1, message=fit.message)
+    return fit.x, info
 
 
 def _log(it, x, f, g):
@@ -254,6 +341,12 @@ def main(argv=None):
     prob["psi"] = psi
     t_sweep = sweep_time(psi.inner, prob["traj"][0], args.nsteps)
     t1 = time.perf_counter()
+    if args.method == "estep":
+        _, _, info = run_estep(args, prob)
+        result = {"args": vars(args), "info": info, "setup_seconds": t1 - t0,
+                  "work": {"sweep_seconds": t_sweep, "psi_counts": dict(psi.counts)}}
+        (out / "result.json").write_text(json.dumps(result, indent=1))
+        return result
     train = train_rollout if args.method == "rollout" else train_em0
     theta, info = train(args, prob, model, theta0)
     t_train = time.perf_counter() - t1
@@ -278,7 +371,8 @@ def parse_args(argv=None):
     """Command-line options (defaults: the L96 study's E-step settings, Arjun's network)."""
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--cfg", required=True, help="DIMSWE cfg whose last LieSplit child is Euler(threewayphysics)")
-    p.add_argument("--method", choices=["rollout", "em0"], required=True)
+    p.add_argument("--method", choices=["rollout", "em0", "estep"], required=True,
+                   help="estep: the EM0 field inversion alone, with per-sweep diagnostics")
     p.add_argument("--setup", choices=[s for s in OUTPUTS if s != "analytic"], default="A")
     p.add_argument("--out", required=True)
     p.add_argument("--nx", type=int, default=None)
@@ -286,7 +380,7 @@ def parse_args(argv=None):
     p.add_argument("--spinup", type=int, default=0)
     p.add_argument("--nsteps", type=int, default=40)
     p.add_argument("--train", type=float, default=0.5)
-    p.add_argument("--obs-fields", default="h,Qv")
+    p.add_argument("--obs-fields", default="h,Qv", help="comma-separated fields, or 'all'")
     p.add_argument("--obs-stride", type=int, default=2)
     p.add_argument("--obs-every", type=int, default=2)
     p.add_argument("--noise", type=float, default=0.01)
@@ -316,6 +410,14 @@ def parse_args(argv=None):
     p.add_argument("--block", type=int, default=0)
     p.add_argument("--order", default="rb", choices=["rb", "rbr"])
     p.add_argument("--cgtol", type=float, default=1e-8)
+    p.add_argument("--cg-maxiter", type=int, default=500,
+                   help="inner CG iterations per block solve (a few usually suffice)")
+    p.add_argument("--reference", type=int, default=0,
+                   help="estep/em0: Gauss–Newton steps of the whole-window reference projection (0: none); "
+                        "saved to reference.npz")
+    p.add_argument("--reference-file", default=None,
+                   help="a reference.npz from an earlier run with the same problem options")
+    p.add_argument("--reference-maxiter", type=int, default=2000, help="CG iterations of each reference step")
     return p.parse_args(argv)
 
 

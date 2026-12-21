@@ -21,6 +21,8 @@ This directory contains helper scripts for generating simulation cfg files, runn
 - `verify_hessp.sh`: staged verification of the second-order (Hessian-vector-product) optimization support, from unit tests to an optional full workflow run (see [Checking gradients](#checking-gradients)).
 - `rk_methods/stability_table.py`: regenerate the stability and SSP table of the Runge–Kutta methods in `docs/sphinx/theory/time_stepping.md` from `dimswe.rk_tableaux` (`--write`); a unit test checks that the committed table is current.
 - `rk_methods/optimize_sspkg.py`: provenance of the generated `KG64` and SSP Kinnmark–Gray (`SSPKG..`) coefficients in `dimswe/rk_tableaux.py` (seeded optimization; takes minutes, not run by the tests).
+- `fieldinv_train.py`: train a learned moist closure from noisy observations of a twin experiment, by k-rollouts (`--method rollout`) or EM0 field inversion plus fit (`--method em0`); `--method estep` runs the field inversion alone with per-sweep errors against the truth and a whole-window reference projection (`--reference`, `--reference-file`). `--cg-maxiter` caps the inner CG iterations of the LSR block solves.
+- `fieldinv_study.sh`: the field-inversion study in stages (`reference`, `cgcap`, `train`, `summary`, `all`), configured by environment variables listed in its header; `fieldinv_summary.py` turns its `result.json` files into Markdown tables.
 - `common.py`, `opt_helpers.py`, `losses.py`: shared helpers (pure-Python, Firedrake-side, and loss construction).
 - `generate_cfgs.sh`, `run_batch.sh`, `compare_runs.sh`, `optimize_params.sh`, `validate.sh`, `plot_validation.sh`, `compare_optimizers.sh`,  `elliptic_convergence.sh`, `advection_convergence.sh`: thin Firedrake-environment wrappers for the Python scripts.
 
