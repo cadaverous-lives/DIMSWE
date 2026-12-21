@@ -14,9 +14,13 @@ Branch `claude/project-thread-pxz52v` (off `main`).
   `tests/integration/test_fieldinv_train.py` (finite differences, transpose identities, dense
   solves, the projection limit of NOTE_LSR_FILTER.md Lemma 1).
 * LSR check (`--method estep`, `workflows/fieldinv_study.sh`): `core.lsr.window_projection`
-  solves one Gauss–Newton block over the whole window to 1e-12, the limit projection LSR should
-  reach. On the 6×6 grid (2 steps, full observations, 1 % noise) the sweeps with exact block
-  solves reach it to 5e-6 (relative to its move from the background; the nonlinear difference),
+  projects the remapped background onto the dynamics in the prior's metric with one Gauss–Newton
+  block over the whole window, solved to 1e-12. This is not the MAP estimate of the global
+  problem: projection LSR is alternating proximal projections onto the blocks' constraint sets,
+  whose limit is the projection of the start onto their intersection only when the sets are
+  affine (linear dynamics, exact block solves: NOTE_LSR_FILTER.md Lemma 1, von Neumann's
+  alternating projections). For nonlinear dynamics it lands elsewhere on the manifold. On the 6×6 grid (2 steps, full observations, 1 % noise) the sweeps with exact block
+  solves end 5e-6 from it (relative to its move from the background), which is the curvature gap,
   the relative defect falls ~10× per sweep, and the state error drops from 1.4e-4 (data) to 8.9e-5.
   Capping the inner CG (`--cg-maxiter`) moves the limit, since every sweep re-anchors at the
   current iterate: 5 iterations land 2 % (state) / 4 % (field) from the reference with the same

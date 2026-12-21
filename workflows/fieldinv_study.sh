@@ -3,8 +3,9 @@
 # Usage: bash workflows/fieldinv_study.sh <stage> [out-root]
 #
 # Stages (each writes <out-root>/<stage>/<run>/result.json; default out-root: runs/fieldinv):
-#   reference  whole-window Gauss–Newton projection of the background (exact inner solves): the
-#              limit projection LSR should reach; slow (one CG over the whole window per step)
+#   reference  whole-window Gauss–Newton projection of the remapped background onto the dynamics
+#              in the prior's metric (not the MAP estimate): the limit of the alternating block
+#              projections for linear dynamics (NOTE_LSR_FILTER.md Lemma 1); slow
 #   cgcap      E-step alone for each inner CG cap in CAPS, scored against the reference
 #   train      k-rollout and EM0 (inner CG cap CAP) for closure setup SETUP, with held-out forecasts
 #   summary    tables of all of the above (python -m workflows.fieldinv_summary)

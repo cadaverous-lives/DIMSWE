@@ -227,7 +227,8 @@ class EStepMonitor:
     """Per-sweep diagnostics of the field inversion against the truth and, optionally, the reference.
 
     The true field is what the moist child adds to ``Ψ`` on the truth, ``c*_j = (x_{j+1} − Ψ(x_j))/h``;
-    the reference is :func:`window_projection` (the exact linearised projection of the background).
+    the reference is :func:`window_projection`, the whole-window projection of the background
+    (the alternating projections' limit for linear dynamics, not the MAP estimate).
     Errors are relative, in the mass norm; the reference distance of ``v`` is relative to the
     reference's move from the background.
     """
