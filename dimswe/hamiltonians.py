@@ -182,6 +182,29 @@ class Hamiltonian_Base(FunctionalBase):
     #def get_aux_vars_list(self):
     #    return self.vars.dhdx_var_list
 
+    def total_energy_form(self, state, coeff, dx):
+        """Return the total energy as a 0-form (the integral of the energy density).
+
+        The default integrates ``compute_total_energy`` with dx. Hamiltonians whose energy has
+        parts on other measures (a learned energy density on its quadrature point space,
+        plans/jax-nn-plan.md section 4) override this; statistics use it in preference to
+        ``compute_total_energy(state) * dx``.
+
+        Args:
+            state: dict of state UFL functions.
+            coeff: coefficient dict (may be None).
+            dx: the model's cell measure.
+        """
+        return self.compute_total_energy(state, coeff) * dx
+
+    def energy_statistic_names(self):
+        """Names of extra energy statistics (for example a learned energy part); none by default."""
+        return []
+
+    def energy_statistic_forms(self, state, coeff, dx):
+        """The 0-forms of the extra energy statistics, keyed by energy_statistic_names (none by default)."""
+        return {}
+
     def get_spacelist(self):
         """Return the spaces of the functional derivatives dH/dx (one per get_aux_vars_list entry).
 
@@ -272,11 +295,12 @@ class ThermalShallowWater_Hamiltonian_LP(ThermalShallowWater_Hamiltonian_Base):
     ``compute_dfdx_linear`` raises ``NotImplementedError``.
     """
 
-    def compute_total_energy(self, state):
+    def compute_total_energy(self, state, coeff=None):
         """Return the pointwise total energy density expression.
 
         Args:
             state: dict of state UFL functions; reads ``'m'``, ``'h'``, ``'S'``.
+            coeff: coefficient dict; not used (Hamiltonians with coefficients use it).
 
         Returns:
             UFL expression for the integrand of the LP total energy.
@@ -372,11 +396,12 @@ class ThermalShallowWater_Hamiltonian_CF(ThermalShallowWater_Hamiltonian_Base):
     """
 
 
-    def compute_total_energy(self, state):
+    def compute_total_energy(self, state, coeff=None):
         """Return the pointwise total energy density expression.
 
         Args:
             state: dict of state UFL functions; reads ``'v'``, ``'h'``, ``'S'``.
+            coeff: coefficient dict; not used (Hamiltonians with coefficients use it).
 
         Returns:
             UFL expression for the integrand of the CF total energy.

@@ -547,6 +547,9 @@ TARGET_LOSS_COMPATIBILITY = {
     "coeffs": {"final", "windowed", "trajectory"},
     "ic-field": {"final", "trajectory"},
     "ic-params": {"final", "trajectory"},
+    # the initial state together with the coefficients and network weights (section 8.3 of
+    # TODO-optimization-backends.md); windowed losses restart from the truth, as for ic-field
+    "coeffs+ic-field": {"final", "trajectory"},
 }
 
 

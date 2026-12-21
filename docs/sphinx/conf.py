@@ -23,6 +23,7 @@ forces real imports, and when it is unset, mocking is used only if ``firedrake``
 imported.
 """
 
+import functools
 import importlib.util
 import os
 import sys
@@ -113,6 +114,7 @@ exclude_patterns = [
     "_templates",
     "**/TODO-*.md",
     "**/HANDOFF-*.md",
+    "plans/**",
 ]
 
 # ---------------------------------------------------------------------------------------------
@@ -149,6 +151,10 @@ if _use_mocked_imports():
         "mpi4py",
         "h5py",
         "pyvista",
+        # the optional optimizer backends (dimswe.optimize_pyrol, dimswe.optimize_optax) import
+        # these inside their functions; mocked in case a module-level import is added
+        "pyrol",
+        "optax",
     ]
 else:
     # Real imports load Firedrake, which initializes PETSc from sys.argv. Sphinx's make mode passes
@@ -156,6 +162,40 @@ else:
     # that report. One thread per process is what Firedrake recommends (it warns otherwise).
     os.environ["PETSC_OPTIONS"] = (os.environ.get("PETSC_OPTIONS", "") + " -options_left no").strip()
     os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+# JAX is an optional dependency (learned components, dimswe.ml). Mock it whenever it is not
+# installed, also with real Firedrake imports, so the dimswe.ml pages build everywhere.
+if importlib.util.find_spec("jax") is None:
+    autodoc_mock_imports = list(globals().get("autodoc_mock_imports", [])) + ["jax"]
+
+
+def _disable_learned_components_gate():
+    """Make dimswe.ml's feature gate pass for the documentation build.
+
+    dimswe.ml.pointwise_operator runs the gate (dimswe.ml.compat) when it is imported, and the gate
+    raises unless Firedrake main, UFL main and JAX are installed. Under the mocks its feature checks
+    are meaningless (a mock has every attribute), and the docs describe the API whatever the stack.
+    So the compat module is loaded from its file (importing the dimswe package here would import
+    Firedrake before the mocks are active), its learned_components_problems reports no problems,
+    and it is registered in sys.modules, where autodoc's later imports find it. The replacement
+    is wrapped with functools.wraps, so the compat page still shows the real function's name,
+    signature and docstring. Library code and test runs are not affected.
+    """
+    path = REPO_ROOT / "dimswe" / "ml" / "compat.py"
+    spec = importlib.util.spec_from_file_location("dimswe.ml.compat", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    @functools.wraps(module.learned_components_problems)
+    def no_problems():
+        """Report no problems (documentation build only)."""
+        return []
+
+    module.learned_components_problems = no_problems
+    sys.modules["dimswe.ml.compat"] = module
+
+
+_disable_learned_components_gate()
 
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False

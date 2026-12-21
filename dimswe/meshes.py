@@ -5,7 +5,17 @@
 function spaces (CG, Hcurl, Hdiv, DG and their vector counterparts). The ``DeRhamComplex``
 is the foundation for all discretizations in DIMSWE and exposes the five FEEC families Q,
 P-, P+, S- and S.
+
+Inside ``with reuse_meshes():``, get_mesh_and_spaces builds each distinct mesh once and gives it
+to every later model with the same mesh inputs (workflows/run_batch.py runs a batch this way).
+In parallel, two meshes built from the same inputs are not always distributed over the ranks in
+the same way: the partitioner (PT-Scotch) keeps a random state across calls, so the partition
+depends on what the process partitioned before. Runs whose states are combined rank by rank, such
+as the truth runs of one joint optimization, must therefore share one mesh.
 """
+
+import contextlib
+import json
 from firedrake import IntervalMesh, PeriodicIntervalMesh, RectangleMesh, PeriodicRectangleMesh, BoxMesh, PeriodicBoxMesh, Mesh, FacetNormal
 from firedrake import FunctionSpace, VectorFunctionSpace, dx, ds, dS, ds_b, ds_t, ds_v, dS_h, dS_v, ExtrudedMesh
 from firedrake import Function, CellDiameter
@@ -119,6 +129,25 @@ def gauss_lobatto_legendre_cube_rule(dimension, degree):
         line_rule = gauss_lobatto_legendre_line_rule(degree)
         result = make_tensor_rule([result, line_rule])
     return result
+
+def quadrature_degree(parameters):
+    """The fixed quadrature degree of the spaces' measures without lumped mass.
+
+    spatial-discretization.quadrature_degree if given, else 3 * order: exact for the cubic
+    polynomial terms of the models (h|v|^2/2, its projections, mass matrices). One fixed degree
+    for every form keeps the brackets' energy cancellation exact (see DeRhamComplex measures).
+
+    Raises:
+        ValueError: if quadrature_degree is not a positive integer.
+    """
+    discretization = parameters['spatial-discretization']
+    degree = discretization.get('quadrature_degree')
+    if degree is None:
+        return 3 * int(discretization['order'])
+    if isinstance(degree, bool) or not isinstance(degree, int) or degree < 1:
+        raise ValueError(f"spatial-discretization.quadrature_degree must be a positive integer, got {degree!r}")
+    return degree
+
 
 def gauss_lobatto_legendre_line_rule(degree):
     """Return a GLL quadrature rule on the reference interval with degree+1 points.
@@ -640,6 +669,41 @@ def build_mesh(parameters, domain):
 #POSSIBLY NEED TO SCALE+CENTER MESH COORDINATES
     return mesh
 
+# the meshes shared while reuse_meshes() is active, by mesh_key; None when inactive
+_SHARED_MESHES = None
+
+
+@contextlib.contextmanager
+def reuse_meshes():
+    """Share one mesh between all models built with the same mesh inputs, while active.
+
+    get_mesh_and_spaces then builds a mesh only for inputs (mesh_key) it has not seen in this
+    context, and reuses the earlier mesh otherwise, so the models have the same distribution and
+    numbering on every MPI rank (see the module docstring). Nested contexts share the outer
+    registry. Leaving the outermost context forgets the meshes.
+    """
+    global _SHARED_MESHES
+    previous = _SHARED_MESHES
+    _SHARED_MESHES = {} if previous is None else previous
+    try:
+        yield
+    finally:
+        _SHARED_MESHES = previous
+
+
+def mesh_key(parameters, domain):
+    """Return a hashable key of everything build_mesh reads: the mesh block, the family and the domain.
+
+    The domain contributes Lx, Ly, Lz, xc, yc and zc (whichever it has). The mesh block's 'dim'
+    entry is left out: get_mesh_and_spaces writes it back (set_dimension) from the mesh type, so
+    the same configuration would otherwise get another key after its first mesh was built.
+    """
+    geometry = tuple(repr(getattr(domain, name, None)) for name in ('Lx', 'Ly', 'Lz', 'xc', 'yc', 'zc'))
+    family = parameters.get('spatial-discretization', {}).get('family')
+    mesh_block = {name: value for name, value in parameters['mesh'].items() if name != 'dim'}
+    return (json.dumps(mesh_block, sort_keys=True, default=repr), repr(family), geometry)
+
+
 def get_mesh_and_spaces(parameters, domain, mesh=None):
     """Build (or reuse) the mesh and the de Rham complex of spaces on it.
 
@@ -648,12 +712,19 @@ def get_mesh_and_spaces(parameters, domain, mesh=None):
 
     If mesh is given (for example a mesh loaded from a truth checkpoint), it is reused instead of
     constructing a new one, so functions loaded from that checkpoint live on the model's mesh.
-    The caller is responsible for the mesh matching the mesh parameters.
+    The caller is responsible for the mesh matching the mesh parameters. Otherwise, inside
+    reuse_meshes(), a mesh built earlier in the context from the same inputs is reused.
 
     The optional parameters['mesh']['periodic_directions'] selects partial periodicity (see
     get_periodic_directions). The resulting periodic directions and domain bounds are recorded on
     the mesh and on the returned spaces (spaces.periodic_directions, spaces.domain_bounds).
     """
+    if mesh is None and _SHARED_MESHES is not None:
+        # reuse_meshes() is active: one mesh per distinct set of mesh inputs
+        key = mesh_key(parameters, domain)
+        if key not in _SHARED_MESHES:
+            _SHARED_MESHES[key] = build_mesh(parameters, domain)
+        mesh = _SHARED_MESHES[key]
     if mesh is None:
         mesh = build_mesh(parameters, domain)
     annotate_mesh(mesh, parameters, domain)
@@ -852,7 +923,17 @@ class DeRhamComplex():
         self._build_from_table('S')
 
     def _build_measures(self, parameters):
-        """dx, dS, ds: GLL rules for Q with lump_mass, the default rules otherwise.
+        """dx, dS, ds: GLL rules for Q with lump_mass, else one fixed quadrature degree.
+
+        Every form of a model must use the same rule for the energy argument of the brackets to
+        hold discretely. Tested with the functional derivatives, the bracket terms cancel
+        pairwise, but the cancelling integrands are rational (a/rho, F.F_perp/rho, ...) and sit in
+        different blocks of the mixed form. Firedrake assembles block by block, so with plain dx
+        and dS each block would get its own estimated degree and the cancellation would fail
+        (semi-discrete dH/dt of 1e-2 relative for CF, 2e-8 for LP;
+        tests/unit/test_energy_conservation.py). The degree is
+        spatial-discretization.quadrature_degree, default 3 * order (exact for the cubic
+        polynomial terms such as h|v|^2/2, its projections and the mass matrices).
 
         On extruded meshes (the 3D Q boxes) Firedrake splits the facets into horizontal and vertical
         ones, so dS is dS_h + dS_v (all interior facets) and ds is ds_v + ds_t + ds_b (all exterior
@@ -870,6 +951,11 @@ class DeRhamComplex():
                 self.dS = dS(scheme=gll_surf_rule)
                 self.ds = ds(scheme=gll_surf_rule)
         else:
-            self.dx = dx
-            self.dS = dS_h + dS_v if extruded else dS
-            self.ds = ds_v + ds_t + ds_b if extruded else ds
+            degree = quadrature_degree(parameters)
+            self.dx = dx(degree=degree)
+            if extruded:
+                self.dS = dS_h(degree=degree) + dS_v(degree=degree)
+                self.ds = ds_v(degree=degree) + ds_t(degree=degree) + ds_b(degree=degree)
+            else:
+                self.dS = dS(degree=degree)
+                self.ds = ds(degree=degree)

@@ -73,6 +73,12 @@ class AdvDensStatistics():
         self.statistics['total_energy'] = np.zeros(nstat)
         self.statistics['total_density'] = np.zeros(nstat)
         self.statistic_names = ['total_energy', 'total_density']
+        # extra energy parts of the Hamiltonian (a learned internal or potential energy), so the
+        # energy exchange with the rest of the total energy can be checked
+        self.energy_statistic_names = list(getattr(hamiltonian, 'energy_statistic_names', lambda: [])())
+        for name in self.energy_statistic_names:
+            self.statistic_names.append(name)
+            self.statistics[name] = np.zeros(nstat)
         for dens in self.density_names:
             self.statistic_names.append('total_' + dens)
             self.statistics['total_' + dens] = np.zeros(nstat)
@@ -144,7 +150,14 @@ class AdvDensStatistics():
             t: current time (a Firedrake ``Constant``).
             coeff: dict of model coefficient ``Function`` objects.
         """
-        self.total_energy_expression = self.hamiltonian.compute_total_energy(xn)*self.dx
+        # total_energy_form lets a Hamiltonian integrate parts of its energy on other measures
+        # (a learned energy on its quadrature point space); older Hamiltonian classes lack it
+        if hasattr(self.hamiltonian, 'total_energy_form'):
+            self.total_energy_expression = self.hamiltonian.total_energy_form(xn, coeff, self.dx)
+        else:
+            self.total_energy_expression = self.hamiltonian.compute_total_energy(xn)*self.dx
+        self.energy_statistic_expressions = (self.hamiltonian.energy_statistic_forms(xn, coeff, self.dx)
+                                             if self.energy_statistic_names else {})
         self.total_density_expression = self.hamiltonian.vars.get_total_density_expr(xn)*self.dx
         self.total_density_expressions = {}
         for dens in self.density_names:
@@ -176,6 +189,8 @@ class AdvDensStatistics():
             stat_step: index into the statistics arrays at which to store results.
         """
         self.statistics['total_energy'][stat_step] = assemble(self.total_energy_expression)
+        for name, form in self.energy_statistic_expressions.items():
+            self.statistics[name][stat_step] = assemble(form)
         self.statistics['total_density'][stat_step] = assemble(self.total_density_expression)
         for dens in self.density_names:
             self.statistics['total_' + dens][stat_step] = assemble(self.total_density_expressions[dens])

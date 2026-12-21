@@ -15,6 +15,33 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Learned (neural-network) components, dimswe/ml (plans/jax-nn-plan.md); they also need Firedrake main.
+# In a Firedrake main environment install DIMSWE with `pip install --no-deps -e .` instead
+# (docs/sphinx/install_firedrake_main.md): resolving "firedrake" there can pull in the releases.
+jax = [
+    "jax",
+]
+# optax optimizer backend, dimswe/optimize_optax.py (TODO-optimization-backends.md section 7); serial,
+# and usable on the Firedrake release too.
+optax = [
+    "jax",
+    "optax",
+]
+# optax's Kronecker-factored methods shampoo and soap (section 7.6), on top of the optax extra: the vendored
+# Shampoo (dimswe/third_party/scalable_shampoo) needs flax and chex; SOAP is soap-jax, not on PyPI, pinned to
+# the commit Phase 0 and the tests ran with.
+optax-precond = [
+    "jax",
+    "optax",
+    "flax",
+    "chex",
+    "soap-jax @ git+https://github.com/haydn-jones/SOAP_JAX@a7c92f174c49b13136294a94ae0d46266b4f671f",
+]
+# PyROL optimizer backend, dimswe/optimize_pyrol.py (TODO-optimization-backends.md section 5). rol-python
+# is published as pre-releases only; this is the build Phase 0 and the tests ran with.
+pyrol = [
+    "rol-python==2026.11.9.dev1945",
+]
 # Sphinx documentation build (docs/sphinx, see docs/Makefile).
 docs = [
     "sphinx>=7.2",
@@ -36,10 +63,14 @@ testpaths = [
 ]
 # Parallel runs: `pip install pytest-xdist`, then `pytest -n auto` (or `-n 8`). Every test writes to
 # its own tmp_path and runs serially (one MPI rank per worker), so tests are independent; the
-# Firedrake kernel cache is shared safely between workers. Use `--dist loadgroup` only if tests are
-# ever grouped with `@pytest.mark.xdist_group`.
+# Firedrake kernel cache is shared safely between workers. CI adds `--dist loadgroup
+# --spread-files-over=450` (see tests/file_groups.py), which groups tests by file with
+# `xdist_group` marks except in the longest files.
 markers = [
     "integration: short integration tests that exercise multiple components",
     "slow: longer tests (e.g. 3D elliptic convergence); deselect with -m 'not slow'",
     "mpi: parallel smoke tests; run with `mpiexec -n 2 pytest -m mpi` (skipped in serial)",
+    "jax: tests of the JAX neural-network operators; skipped when jax is not installed",
+    "optax: tests of the optax optimizer backend; run in the dedicated CI job, skipped without optax",
+    "pyrol: tests of the PyROL optimizer backend; run in the dedicated CI job, skipped without rol-python",
 ]

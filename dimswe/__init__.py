@@ -28,7 +28,8 @@ from .metric_brackets import *
 from .models import *
 from .numpy_helpers import *
 from .operators import *
-from .optimize import *
+from .optimize_common import *
+from .optimize_scipy import *
 from .output import *
 from .parameters import *
 from .parameters import *

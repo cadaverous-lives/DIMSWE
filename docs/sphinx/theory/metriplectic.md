@@ -205,6 +205,29 @@ The topography $b$ is interpolated from the initial condition's `bottom_topograp
 without topography, and for the 1D ones, which do not set it). Before this was fixed, $b$ stayed zero in every
 run, so results for initial conditions with topography such as `TC5` changed with the fix.
 
+(metri-learned-hamiltonians)=
+### Learned potential or internal energy
+
+`tswe-nn` and `mtswe-nn` use the same variables with
+{py:class}`~dimswe.neural_hamiltonians.NeuralThermalShallowWater_Hamiltonian_CF` or `_LP`, configured by the
+{ref}`cfg-neural-hamiltonian` block. A pointwise network $e_\theta$ (JAX, evaluated at the quadrature
+points of the physics measure $\mathrm{d}x_P$) replaces part of the energy, and **never the kinetic
+energy**:
+
+| `energy_part` | $H$ (CF; LP uses $\frac{m\cdot m}{2h}$ for the kinetic term) | learned functional derivatives |
+| --- | --- | --- |
+| `internal` | $\int \tfrac12 h\,v\cdot v + S b \,\mathrm{d}x + \int e_\theta(h, S)\,\mathrm{d}x_P$ | $B_h \mathrel{+}= \partial_h e_\theta$, $B_S \mathrel{+}= \partial_S e_\theta$ |
+| `potential` | $\int \tfrac12 h\,v\cdot v\,\mathrm{d}x + \int e_\theta(h, S; b)\,\mathrm{d}x_P$ | the same, with $b$ a fixed input |
+
+With `architecture: residual`, $e_\theta$ is the analytic term plus $\varepsilon\,\mathrm{NN}_\theta$, with a
+zero-initialized last layer, so the model starts exactly at the analytic one. The network sees $h$ and $S$
+only, so $F = h v$ (CF) and $u = m/h$ (LP) stay analytic. The learned terms of $B_h$ and $B_S$ are projected
+with the same measure $\mathrm{d}x_P$ as the energy, so the projected $B$ is the exact discrete variational
+derivative of the discrete $H$, and the Poisson bracket conserves the learned energy as it does the analytic
+one. These Hamiltonians need projected functional derivatives, so they are available for `metriplectic`
+models only, not for `advdens-cf-h1`. How the network enters the forms and is differentiated is described in
+{doc}`neural_operators`.
+
 (metri-discrete)=
 ## Discrete formulation
 
@@ -370,7 +393,11 @@ Because the diamond terms are built from the same forms as the transport terms, 
   {eq}`metri-weak` tested with $\hat v = F$ and $\hat a = B_a$. In that test the transport and diamond terms cancel
   pairwise by {eq}`metri-discrete-diamond`, for any upwinding. The vorticity and Coriolis terms vanish pointwise since
   $F\cdot F^\perp = 0$, and the LP momentum operator is antisymmetric, $\mathcal{T}_m(u, m, u) = 0$, facet terms
-  included. So $H$ is conserved by the semi-discrete Hamiltonian dynamics.
+  included. So $H$ is conserved by the semi-discrete Hamiltonian dynamics. Discretely, this needs every integral
+  to use one quadrature rule. The cancelling integrands are rational (for example $a/\rho$), so they are not
+  integrated exactly, and they sit in different blocks of the mixed form, which Firedrake assembles separately.
+  So the spaces' measures use the GLL rule with `lump_mass`, and otherwise one fixed degree
+  (`spatial-discretization.quadrature_degree`, default $3r$), never a per-block estimate.
 - **Mass.** Testing a density equation with $\hat a = 1$ gives zero, since the facet terms cancel ($n^+ = -n^-$)
   and $\nabla 1 = 0$: the integral of every density, active or inactive, is conserved.
 
@@ -457,7 +484,23 @@ Forcing terms listed in `model.forcing_terms` add their own `rhs` to {eq}`metri-
 
 - `threewayphysics` ({py:class}`~dimswe.physics.ThreeWayPhysics`, moist model): exchange between
   $Q_v$, $Q_c$, $Q_r$ and the source of $S$;
+- `neuralthreewayphysics` ({py:class}`~dimswe.neural_physics.NeuralThreeWayPhysics`, moist model, Firedrake
+  main): the same exchange with learned condensation, evaporation and autoconversion rates, see
+  {ref}`metri-learned-physics`;
 - `hyperviscosity` and `dg1limiter` are written for the H1 formulation, see {doc}`advdens_h1`.
+
+(metri-learned-physics)=
+### Learned moist physics
+
+{py:class}`~dimswe.neural_physics.NeuralThreeWayPhysics` keeps the structure of `threewayphysics`; a network
+(JAX, evaluated at the quadrature points of the physics measure) only supplies the three rates, condensation
+$C$, evaporation $E$ and autoconversion $A$, from the features $q_v, q_c, q_r, s, h, q_\mathrm{sat}$ and $b$.
+With `mode: residual`, they are the analytic rates times $\exp(N_k)$ (a zero-initialized last layer starts at
+the analytic physics); with `mode: rates`, they are $r_0\,\mathrm{softplus}(N_k)$. In both modes the caps
+$C \le \max(0, q_v/\Delta t)$, $E \le q_c/\Delta t$ and $A \le \max(0, q_c/\Delta t - E)$ keep $q_v, q_c \ge 0$
+over one Euler step, and the sources $S_v = E - C$, $S_c = C - E - A$, $S_r = A$, $S_b = E - C$ are one
+integrand on one quadrature rule, so total water is conserved discretely.
+See {doc}`neural_operators` for the rate networks and how they are differentiated.
 
 ## Time integration
 

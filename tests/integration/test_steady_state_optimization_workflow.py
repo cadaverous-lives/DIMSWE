@@ -5,27 +5,15 @@ import sys
 import pytest
 import yaml
 
-from dimswe.parameters import get_parameters
-from run_model import run_model
-from tests.conftest import make_elliptic_parameters
+from tests.workflow_runs import make_elliptic_truth_run
 from workflows.common import dump_yaml
 
 pytestmark = pytest.mark.integration
 
 
 def make_truth_run(run_dir, kappa, k=1):
-    """An elliptic truth run directory (run.cfg + sim.h5) with constant kappa.
-
-    k = 1 (grad-curl) has both sigma and u, so sigma-based losses are meaningful.
-    """
-    parameters = make_elliptic_parameters(2, 'grad-curl', k, 'essential', n=6, order=2, problem='sine')
-    parameters['elliptic']['coefficients'] = {'kappa': {'value': kappa}}
-    parameters['output'].update({'outfile_name': str(run_dir / 'sim'), 'output_aux_vars': False,
-                                 'output_freq': 1, 'stat_freq': 1})
-    run_dir.mkdir(parents=True, exist_ok=True)
-    dump_yaml(parameters, run_dir / 'run.cfg')
-    run_model(get_parameters(run_dir / 'run.cfg'))
-    return parameters
+    """An elliptic truth run directory (run.cfg + sim.h5) with constant kappa (tests/workflow_runs.py)."""
+    return make_elliptic_truth_run(run_dir, kappa, k=k)
 
 
 def run_optimize(monkeypatch, spec_path, *extra):

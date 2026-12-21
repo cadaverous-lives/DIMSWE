@@ -3,6 +3,29 @@
 Smaller items that do not belong to one of the feature plans (`TODO-*.md`). Each entry says what was
 seen, where, and what would fix it.
 
+## Revisit: serendipity (`S`) tests marked as expected failures on Firedrake main (FInAT bug)
+
+**What was seen.** On 2026-12-18 the Firedrake main image picked up FInAT commit `82e8599a`
+(firedrakeproject/fiat#336). Since then any TSFC kernel with a BDMCE or BDMCF argument or coefficient
+fails to compile with `AttributeError: 'NoneType' object has no attribute 'deriv_dict'`: assembly too,
+not just interpolation. `FiatElement.basis_evaluation` now asks `has_pointwise_dual_basis`, which builds
+the dual basis, and FIAT's BDMCE/BDMCF dual sets are `None` nodes; `has_pointwise_dual_basis` only
+catches `NotImplementedError`. DIMSWE's 2D serendipity family uses these spaces for H(curl) and H(div)
+(`dimswe.meshes.family_elements`), so `tests/unit/test_derham_families.py` (`S-2D-r2`, `S-2D-r3`) and the
+k = 1, 2 cases of `S-2D-r2` in `tests/integration/test_elliptic_families.py` failed. They passed on CI
+only when a restored kernel cache already held their kernels.
+
+**What was done.** `tests/upstream_issues.py` checks for the bug directly (FInAT `basis_evaluation` on
+a BDMCE element), and those cases are non-strict expected failures while it finds it (a kernel cache
+can still let them pass). `tests/unit/test_upstream_issues.py` holds the minimal failing example as a
+strict expected failure.
+
+**Revisit** when the upstream issue is fixed (for example by raising `NotImplementedError` from the
+dual basis of elements with `None` nodes, or by catching `AttributeError` in
+`has_pointwise_dual_basis`): the marks lift themselves once the check stops finding the bug. Then
+remove the check, the marks, `tests/unit/test_upstream_issues.py`'s test and this entry once the
+Firedrake release has the fix too.
+
 ## LP model: wave-speed (characteristic) penalties on the facet fluxes
 
 **What was seen.** The LP model (DG depth, buoyancy and momentum) is about one order less accurate than CF

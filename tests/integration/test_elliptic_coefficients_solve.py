@@ -13,7 +13,7 @@ from firedrake import Function, assemble, dx, inner
 
 from dimswe.elliptic import EllipticProblem
 from dimswe.elliptic_eigen import HodgeLaplacianEigenproblem
-from dimswe.optimize import SteadyStateConstrainedOptimization, taylor_test
+from dimswe.optimize_common import SteadyStateConstrainedOptimization, taylor_test
 from tests.conftest import make_elliptic_parameters
 
 

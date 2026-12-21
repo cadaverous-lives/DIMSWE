@@ -28,11 +28,21 @@
   - The time stepping schemes can take both forward and adjoint steps, where the latter leverages the built-in derivative capabilities of UFL
   - The explicit RK and LieSplit schemes can also take tangent-linear and second-order adjoint steps, whose forms are UFL directional derivatives of the forward and adjoint step forms
 
-- PDE-constrained optimization is done using scipy.optimize routines combined with the adjoint time stepping capabilities.
-- Gradients (Jacobians) are computed with the discrete adjoint, so any first-order scipy method (for example L-BFGS-B) can be used
-- Hessian-vector products are computed with a forward-over-adjoint scheme, following equation 2.11 of `petsc-opt.pdf`: a tangent-linear forward sweep, then a combined first- and second-order adjoint backward sweep. This enables the second-order scipy methods Newton-CG, trust-ncg, trust-krylov and trust-constr (only trust-constr also handles bounds)
+- PDE-constrained optimization combines the adjoint time stepping capabilities with one of four optimizer backends, chosen with `optimizer.backend` in the optimization workflow (`workflows/README.md`, "Optimizer backends"):
+  - `scipy` (`scipy.optimize.minimize`, the default), `tao` (PETSc TAO, which comes with Firedrake), `pyrol` (Sandia's ROL, `pip install 'dimswe[pyrol]'`) and `optax` (JAX first-order methods, L-BFGS, Shampoo and SOAP, `pip install 'dimswe[optax]'`)
+  - TAO and PyROL also run controls distributed over MPI ranks (initial-state fields, steady DG0 fields, and those together with coefficients and network weights); SciPy and optax run coefficients, network weights and initial-condition parameters on any number of ranks, and fields on one
+  - `optimizer.stages` chains backends in one job (for example optax Adam, then TAO's bounded Newton trust region), `ic_bounds` bounds the optimized initial state, the `coeffs+ic-field` target optimizes coefficients, network weights and the initial state together, and `optimizer.inner_product: auto | diagonal` measures field controls in the L2 inner product, so iteration counts do not grow with the mesh
+  - The code is in `dimswe/optimize_common.py` (backend-neutral: objectives, adjoints, `ReducedProblem`) and `dimswe/optimize_scipy.py`, `optimize_tao.py`, `optimize_pyrol.py` and `optimize_optax.py`
+- Gradients (Jacobians) are computed with the discrete adjoint, so any first-order method (for example L-BFGS-B) can be used
+- Hessian-vector products are computed with a forward-over-adjoint scheme, following equation 2.11 of `petsc-opt.pdf`: a tangent-linear forward sweep, then a combined first- and second-order adjoint backward sweep. This enables the second-order methods: SciPy's Newton-CG, trust-ncg, trust-krylov and trust-constr (only trust-constr also handles bounds), TAO's Newton line-search and trust-region methods (`bnls`, `bntr`, ... with bounds) and PyROL's `newton-krylov` and `trust-region`
 - Hessian-vector products are available for coefficients, initial states, both together, and analytic initial-condition parameters, with the explicit RK and LieSplit time steppers. The full Hessian matrix is never formed, so methods that need it (dogleg, trust-exact) are not supported
 - See `docs/hessian_vector_products.md` for the derivation and design, and `workflows/README.md` for how to choose a method in the optimization workflow and compare methods
+
+- Learned (JAX neural-network) components can replace parts of the thermal shallow water models (see the [neural operator notes](https://amdis-snl.github.io/DIMSWE/theory/neural_operators.html)):
+  - A learned internal or potential energy in the Hamiltonian (`tswe-nn`, `mtswe-nn`, CF and LP): energy is still conserved, since the brackets are unchanged
+  - Learned condensation, evaporation and autoconversion rates (`neuralthreewayphysics`): water is still conserved, since the rates only move water between species
+  - The networks are evaluated at the quadrature points through Firedrake's `JaxOperator`. Their weights are model coefficients with adjoint gradients and Hessian-vector products, so they are trained with the same optimization workflow (`workflows/README.md`, "Learned components")
+  - They need JAX and Firedrake and UFL from their `main` branches; in that environment install DIMSWE with `pip install --no-deps -e .` (plus `pip install matplotlib pyyaml`), since resolving its `firedrake` dependency can replace them by releases ([install notes](https://amdis-snl.github.io/DIMSWE/install_firedrake_main.html)); the analytic models need neither
 
 
 - Linear advection `d a/dt + L_u a = 0` of differential forms of every implemented degree (0-forms, Hcurl/Hdiv k-forms, densities and covector-valued top forms) by a prescribed, possibly time-dependent velocity can be run with `model.type: advection` (see `advection.cfg` and the [advection notes](https://amdis-snl.github.io/DIMSWE/theory/advection.html))
@@ -56,7 +66,14 @@
   (one serial Firedrake process per worker; every test writes only to its own temporary directory).
 - The first run after a Firedrake update or cache clear is much slower: Firedrake compiles and caches a kernel for
   every distinct form. Later runs reuse the cache.
-- CI (`.github/workflows/auto-test.yml`) runs four jobs at the same time: `unit`, `integration` (both
-  `not slow and not mpi`), `slow` (the 3D and other `slow`-marked tests) and `mpi` (`mpiexec -n 2 pytest -m mpi`).
-  The first three use `pytest -n auto --dist loadfile`, and every job keeps Firedrake's compiled-kernel cache between
-  runs with `actions/cache`.
+- CI (`.github/workflows/auto-test.yml`) runs these jobs at the same time, each against the Firedrake release and
+  Firedrake main: `unit-1` ... `unit-4` (`tests/unit`, split by file), `integration-1` and `integration-2`
+  (`tests/integration`; both directories `not slow and not mpi`), `slow` (the 3D and other `slow`-marked tests) and
+  `mpi` (`mpiexec -n 2 pytest -m mpi`). All but `mpi` use `pytest -n logical --dist loadgroup --spread-files-over=450`,
+  and every job keeps Firedrake's compiled-kernel cache between runs with `actions/cache`, compiling kernels for
+  `x86-64-v3` so the cache fits every runner.
+- `--file-group=I/N` runs only the test files assigned to group I of N, balanced by the per-file times in
+  `tests/test_durations.json`; `--file-durations=PATH` records those times; with `--dist loadgroup`,
+  `--spread-files-over=SECONDS` spreads the test functions of files recorded as longer than SECONDS over the
+  pytest-xdist workers (see `tests/file_groups.py`).
+- The `mpi` tests (`tests/integration/test_parallel_features.py`, `test_learned_components_mpi.py`, `test_optimizer_backends_mpi.py` and an elliptic smoke test) check what only goes wrong in parallel: coefficient and network-weight gradients and Hessian-vector products (Taylor tests, and the same values on every rank), the global coefficient arrays of the optimizer, loading the truth runs of one batch together, and every optimizer backend run through the optimization workflow on 2 ranks (TAO and PyROL on the distributed initial-state targets, every backend on coefficients and network weights). The PyROL and optax MPI tests run in those backends' CI jobs. Shared helpers are in `tests/mpi_helpers.py`. In parallel, compare rank-local arrays of two runs only if they share one mesh.

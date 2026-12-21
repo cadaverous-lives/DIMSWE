@@ -24,7 +24,7 @@ from firedrake import Constant, Function, assemble, dx, inner
 
 from dimswe.logger import EmptyLogger
 from dimswe.models import get_model
-from dimswe.optimize import taylor_test
+from dimswe.optimize_common import taylor_test
 from dimswe.timestepping import get_timestepper
 from tests.conftest import make_advection_parameters
 from tests.gradient_helpers import (SOLVER_PARAMETERS, assert_repeatable, assert_taylor_convergence, flat,

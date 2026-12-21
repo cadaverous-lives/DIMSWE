@@ -218,6 +218,27 @@ def test_breakdown_accounts_for_every_second(records):
     assert sum(entry["share"] for entry in hessp.values()) == pytest.approx(1.0)
 
 
+def test_learned_operator_regions_are_reported_beside_the_work_regions():
+    """The jax operator regions are nested in work regions, so they are listed separately."""
+    record = {"label": "hessp-1", "kind": "hessp", "seconds": 10.0, "regions": {
+        "hessp-1": {"calls": 1, "seconds": 10.0},
+        "hessp-1/soa stages": {"calls": 2, "seconds": 6.0},
+        "hessp-1/soa stages/jax operator inputs": {"calls": 3, "seconds": 1.0},
+        "hessp-1/soa stages/jax operator evaluation": {"calls": 5, "seconds": 2.0},
+        "hessp-1/weights hessian increments": {"calls": 1, "seconds": 1.0},
+        "hessp-1/weights hessian increments/jax operator vjp": {"calls": 1, "seconds": 0.5},
+    }}
+    learned = profile_hvp.learned_operator_breakdown(record)
+    assert set(learned) == set(profile_hvp.LEARNED_OPERATOR_REGIONS)
+    assert learned["jax operator evaluation"] == {"seconds": 2.0, "calls": 5, "share": 0.2}
+    assert learned["jax operator vjp"]["seconds"] == 0.5
+    categories = profile_hvp.breakdown(record)
+    # the weight increments are a work region of their own; the nested jax regions are not added again
+    assert categories["weights hessian increments"]["seconds"] == 1.0
+    assert categories["other"]["seconds"] == pytest.approx(3.0)
+    assert profile_hvp.learned_operator_breakdown({"label": "obj-1", "seconds": 1.0, "regions": {}}) == {}
+
+
 def test_stage_costs_are_per_sub_integrator_and_relative_to_a_forward_pass(records):
     costs = summarize(records, NSTEPS, NSUBSTEPS)["stage_costs"]["hessp"]
     assert set(costs) == set(LABELS)
@@ -420,7 +441,7 @@ def test_profile_script_wraps_the_driver_and_the_flamegraph():
 def test_real_gradient_and_hvp_match_the_stage_pass_cost_model():
     """Run obj, jac and hessp on tests/tswe_small.cfg and count the instrumented stage passes."""
     pytest.importorskip("firedrake")
-    from dimswe.optimize import ParametricInitialCondition
+    from dimswe.optimize_common import ParametricInitialCondition
     from tests.gradient_helpers import setup_problem
 
     nsteps = 3

@@ -19,12 +19,14 @@ This directory contains helper scripts for generating simulation cfg files, runn
 - `optimizer_baseline.sh`: run the representative L-BFGS-B vs Newton-CG problem and save or check the optimizer regression baseline (see [Comparing optimizer methods](#comparing-optimizer-methods)).
 - `profile_hvp.sh`: profile the objective, gradient and Hessian-vector-product evaluations of one optimization job, with an optional PETSc flamegraph (see [Profiling evaluations](#profiling-evaluations)).
 - `verify_hessp.sh`: staged verification of the second-order (Hessian-vector-product) optimization support, from unit tests to an optional full workflow run (see [Checking gradients](#checking-gradients)).
+- `pretrain_nn.py`: fit a learned component offline to the analytic model it replaces, on truth states, as a warm start (see [Learned components](#learned-components)).
+- `make_teacher_weights.py`: write "teacher" network weights, the truth of a learned-component twin experiment (see [Learned components](#learned-components)).
 - `rk_methods/stability_table.py`: regenerate the stability and SSP table of the Runge–Kutta methods in `docs/sphinx/theory/time_stepping.md` from `dimswe.rk_tableaux` (`--write`); a unit test checks that the committed table is current.
 - `rk_methods/optimize_sspkg.py`: provenance of the generated `KG64` and SSP Kinnmark–Gray (`SSPKG..`) coefficients in `dimswe/rk_tableaux.py` (seeded optimization; takes minutes, not run by the tests).
 - `fieldinv_train.py`: train a learned moist closure from noisy observations of a twin experiment, by k-rollouts (`--method rollout`) or EM0 field inversion plus fit (`--method em0`); `--method estep` runs the field inversion alone with per-sweep errors against the truth and a whole-window reference projection (`--reference`, `--reference-file`). `--cg-maxiter` caps the inner CG iterations of the LSR block solves.
-- `fieldinv_study.sh`: the field-inversion study in stages (running it on a shared server: `FIELDINV_STUDY.md`) (`reference`, `cgcap`, `train`, `summary`, `all`), configured by environment variables listed in its header; `fieldinv_summary.py` turns its `result.json` files into Markdown tables.
-- `common.py`, `opt_helpers.py`, `losses.py`: shared helpers (pure-Python, Firedrake-side, and loss construction).
-- `generate_cfgs.sh`, `run_batch.sh`, `compare_runs.sh`, `optimize_params.sh`, `validate.sh`, `plot_validation.sh`, `compare_optimizers.sh`,  `elliptic_convergence.sh`, `advection_convergence.sh`: thin Firedrake-environment wrappers for the Python scripts.
+- `fieldinv_study.sh`: the field-inversion study in stages (`reference`, `cgcap`, `train`, `summary`, `all`), configured by environment variables listed in its header (running it on a shared server: `FIELDINV_STUDY.md`); `fieldinv_summary.py` turns its `result.json` files into Markdown tables.
+- `common.py`, `opt_helpers.py`, `losses.py`, `learned.py`: shared helpers (pure-Python, Firedrake-side, loss construction, and learned components).
+- `generate_cfgs.sh`, `run_batch.sh`, `compare_runs.sh`, `optimize_params.sh`, `validate.sh`, `plot_validation.sh`, `compare_optimizers.sh`,  `elliptic_convergence.sh`, `advection_convergence.sh`, `pretrain_nn.sh`, `make_teacher_weights.sh`: thin Firedrake-environment wrappers for the Python scripts. They activate `~/venv-firedrake`, or the environment in `DIMSWE_VENV` if it is set (for example `export DIMSWE_VENV=~/venv-firedrake-main` for learned components, which need Firedrake main).
 
 The Python entrypoints can also be called directly as scripts from the repository root, for example `python -I workflows/generate_cfgs.py ...`, which keeps imports isolated while still allowing the scripts to add the project root to `sys.path` explicitly.
 
@@ -227,7 +229,7 @@ Examples for every target:
 |---|---|---|
 | `examples/truth_coeff_sweep.cfg` | `examples/optimize_coeff.cfg` | `coeffs` |
 | `examples/truth_ic_sweep.cfg` | `examples/optimize_ic_params.cfg` | `ic-params` |
-| `examples/truth_ic_sweep.cfg` | `examples/optimize_ic_field.cfg` | `ic-field` (serial only) |
+| `examples/truth_ic_sweep.cfg` | `examples/optimize_ic_field.cfg` | `ic-field` (serial only with SciPy; see the backend examples below) |
 | `examples/truth_subsaturation_sweep.cfg` | `examples/optimize_ic_params_subsaturation.cfg` | `ic-params`, bounded (initial saturation) |
 
 Second-order counterparts solve the same problems with Hessian-vector products. Each one differs from its L-BFGS-B example only in `optimization_name` and the `optimizer` section, so the two output roots can be compared job by job using `nit`, `nfev`, `njev` and `nhvp` in `result.yaml`:
@@ -236,6 +238,19 @@ Second-order counterparts solve the same problems with Hessian-vector products. 
 |---|---|---|---|
 | `examples/optimize_coeff.cfg` | `examples/optimize_coeff_trust_constr.cfg` | `trust-constr` (handles the coefficient bounds) | `coeffs` |
 | `examples/optimize_ic_params.cfg` | `examples/optimize_ic_params_newton_cg.cfg` | `Newton-CG` (`ox`, `oy` have no bounds) | `ic-params` |
+| `examples/optimize_nn_hamiltonian.cfg` | `examples/optimize_nn_hamiltonian_newton_cg.cfg`, `examples/optimize_nn_hamiltonian_trust_constr.cfg` | `Newton-CG` (`use_bounds: false`), `trust-constr` | `coeffs` with network weights ([learned components](#learned-components)) |
+
+Backend counterparts solve the same problems with another [optimizer backend](#optimizer-backends), again differing only in `optimization_name` and the `optimizer` section:
+
+| SciPy example | Backend example | Backend and method | Run with |
+|---|---|---|---|
+| `examples/optimize_coeff.cfg` | `examples/optimize_coeff_tao.cfg` | TAO `blmvm` | any rank count |
+| `examples/optimize_coeff.cfg` | `examples/optimize_coeff_pyrol_linmore.cfg` | PyROL `trust-region` (Lin-More, HVPs) | any rank count; `dimswe[pyrol]` |
+| `examples/optimize_ic_field.cfg` | `examples/optimize_ic_field_tao.cfg`, `examples/optimize_ic_field_pyrol.cfg` | TAO `lmvm`, PyROL `lbfgs` | **any rank count** (the field is distributed); PyROL needs `dimswe[pyrol]` |
+| `examples/optimize_nn_hamiltonian.cfg` | `examples/optimize_nn_hamiltonian_optax_adam.cfg` | optax `adam`, with a partitioned learning rate | 1 rank or more (replicated); `dimswe[optax]` |
+| `examples/optimize_nn_hamiltonian.cfg` | `examples/optimize_nn_hamiltonian_optax_soap.cfg` | optax `soap` on the weight matrices (experimental) | `dimswe[optax-precond]` |
+| `examples/optimize_nn_hamiltonian.cfg` | `examples/optimize_nn_hamiltonian_tao_bntr.cfg` | TAO `bntr` (bounded Newton trust region, HVPs) | any rank count |
+| `examples/optimize_elliptic.cfg` | `examples/optimize_elliptic_tao_bntr.cfg` | TAO `bntr` | any rank count, field parameters included |
 
 ## Step 1: truth data
 
@@ -263,6 +278,7 @@ Things to keep in mind for truth runs:
 - Run the truth with `treat_as_coeffs: false`. The optimizer turns on `treat_as_coeffs` for the sections it optimizes; both settings give the same equations.
 - Use **short runs saved often**. The losses compare against saved outputs, so every observation step must be a multiple of `output.output_freq`. Each optimizer iteration integrates the training window forward and backward and holds every state of the window in memory.
 - Optimization and validation reuse the truth run's discretization, mesh and time step. Truth and optimization at different resolutions are not supported.
+- In parallel, truth runs that are optimized jointly (or loaded together, as `profile_hvp.py` does) must share one mesh layout. `run_batch.py` builds one mesh per distinct mesh configuration and reuses it for every run of the batch (`dimswe.meshes.reuse_meshes`), because two meshes built separately in one process need not be distributed over the ranks in the same way (the partitioner keeps a random state across calls). So produce such truth runs in one `run_batch.py` call, with the rank count used later. Truth runs written before this change, or by separate processes, can fail with "Truth runs do not share the same mesh layout"; rerun them together (delete their run directories, or run without `--skip-existing`).
 
 **Existing runs as truth.** Any run directory containing `run.cfg` and `sim.h5` (for example one written by `run_batch.py`) can be used as truth, either through a manifest or by listing it in the optimization spec:
 
@@ -289,7 +305,7 @@ truth:
   manifest: ../generated/truth-physics/manifest.yaml   # and/or runs: [...]
   mode: per-run                         # per-run: one optimization per truth run
                                         # joint: one optimization over all truth runs (coeffs only)
-target: coeffs                          # coeffs | ic-params | ic-field
+target: coeffs                          # coeffs | ic-params | ic-field | coeffs+ic-field
 parameters:
   threewayphysics.gamma_r: {initial: 0.0015, bounds: [1.0e-5, 0.01], scale: 0.001}
   threewayphysics.qprecip: {initial: 0.00007, bounds: [1.0e-6, 0.001], scale: 0.0001}
@@ -304,7 +320,8 @@ losses:
 normalize: true
 overrides: {}                           # optional dotted-path changes to the truth cfg
 optimizer:
-  method: L-BFGS-B                      # a scipy.optimize.minimize method; see "Optimizer methods"
+  backend: scipy                        # scipy | tao | pyrol | optax; see "Optimizer backends"
+  method: L-BFGS-B                      # a method of the backend (null: its default); see "Optimizer methods"
   gtol: 1.0e-8
   ftol: 1.0e-12
   maxiter: 60
@@ -315,6 +332,9 @@ optimizer:
   xtol: null                            # step/trust-radius tolerance for Newton-CG and trust-constr
   checkpoint: null                      # null = stages when the timestepper allows it; states: less memory, slower
   mass_inverse: auto                    # mass-matrix inverse of the RK stage solves: auto, diagonal, cellwise or factor
+  weight_decay: 0.0                     # (lambda/2) ||theta - theta0||^2 on trained network weights (learned components)
+  inner_product: l2                     # l2 | auto | diagonal: L2 (lumped mass / mass diagonal) on field variables; see "Optimizer backends"
+  # tao: {options: {}}                  # only the selected backend's section; see "Optimizer backends"
 output_root: runs/optimizations
 ```
 
@@ -347,7 +367,7 @@ The tangent-linear and second-order adjoint forms are UFL directional derivative
 
 Restrictions, all checked when the spec is loaded (also with `--dry-run`):
 
-- **Bounds.** The `coeffs` target is always bounded by the model's coefficient bounds, and per-parameter `bounds` can narrow them. The `ic-params` target is bounded when a free parameter has a finite bound: its spec `bounds`, or otherwise the initial condition's default bounds (for example `initial-conditions.subsaturation` in `[0, 1]`). `ic-field` has no bounds. Of the second-order methods, only `trust-constr` handles bounds. `Newton-CG`, `trust-ncg` and `trust-krylov` are rejected for a bounded target unless you set `use_bounds: false`. That setting drops the bounds entirely, defaults included, and is itself rejected if any parameter sets `bounds`. For `ic-params`, spec bounds are checked when the spec is loaded, and the default bounds when the job builds its problem, before it starts.
+- **Bounds.** The `coeffs` target is always bounded by the model's coefficient bounds, and per-parameter `bounds` can narrow them. The `ic-params` target is bounded when a free parameter has a finite bound: its spec `bounds`, or otherwise the initial condition's default bounds (for example `initial-conditions.subsaturation` in `[0, 1]`). `ic-field` and `coeffs+ic-field` are bounded only on the state variables `ic_bounds` lists (the `ic_bounds` key, under "Targets"). Of SciPy's second-order methods, only `trust-constr` handles bounds (TAO's `b*` Newton methods and PyROL's `trust-region` do too, see "Optimizer backends"). `Newton-CG`, `trust-ncg` and `trust-krylov` are rejected for a bounded target unless you set `use_bounds: false`. That setting drops the bounds entirely, defaults included, and is itself rejected if any parameter sets `bounds`. For `ic-params`, spec bounds are checked when the spec is loaded, and the default bounds when the job builds its problem, before it starts.
 - **No full Hessian.** `dogleg` and `trust-exact` need the full Hessian matrix, which DIMSWE does not form. Use an HVP method instead.
 - **`use_hessp`.** The default `null` uses HVPs for the second-order methods and leaves first-order methods unchanged. `true` with a first-order method is an error. `false` with `trust-ncg` or `trust-krylov`, which require HVPs, is an error too.
 - **`xtol`.** Only `Newton-CG` and `trust-constr` accept `xtol`. Newton-CG stops only on `xtol` and ignores `gtol`.
@@ -366,13 +386,87 @@ Restrictions, all checked when the spec is loaded (also with `--dry-run`):
 
 The examples `examples/optimize_ic_params_newton_cg.cfg` and `examples/optimize_coeff_trust_constr.cfg` solve the same problems as their L-BFGS-B counterparts (see the [Quick start](#quick-start) tables). Use [Comparing optimizer methods](#comparing-optimizer-methods) to compare the results.
 
+### Optimizer backends
+
+`optimizer.backend` selects the optimizer library (`dimswe.optimize_common.run_minimize`). The method names, what each method can do and how it stops are the backend's own. With `method: null` (the default) the backend picks its method from the problem's bounds; specs that name no backend run SciPy's `L-BFGS-B`, as before.
+
+| `backend` | Methods (default unbounded / bounded) | HVP methods | Bounds | `gtol` tests | MPI (`ic-field`, steady fields) | Extra |
+|---|---|---|---|---|---|---|
+| `scipy` | `scipy.optimize.minimize` methods (`L-BFGS-B` / `L-BFGS-B`) | `Newton-CG`, `trust-ncg`, `trust-krylov`, `trust-constr` | bounded methods; scipy warns about and ignores bounds for `CG`, `BFGS` | max-norm | serial | - |
+| `tao` | PETSc TAO types `lmvm`, `blmvm`, `bqnls`, `bqnkls`, `cg`, `bncg`, `nls`, `ntr`, `ntl`, `bnls`, `bntr`, `bntl`, `tron` (`lmvm` / `blmvm`) | `nls`, `ntr`, `ntl`, `bnls`, `bntr`, `bntl`, `tron` | the `b*` types and `tron`; any other type with bounds is an error | 2-norm | parallel | none (petsc4py) |
+| `pyrol` | `lbfgs`, `newton-krylov`, `trust-region` (Lin-More with bounds), `cg` (`lbfgs` / `lbfgs`) | `newton-krylov`, `trust-region` | `lbfgs`, `trust-region` | 2-norm | parallel | `pip install 'dimswe[pyrol]'` |
+| `optax` | `adam`, `adamw`, `rmsprop`, `sgd`, `lbfgs`, `shampoo`, `soap` (`adam` / `adam`) | none | first-order methods, by projection onto the bounds; `lbfgs` with bounds is an error | 2-norm | serial | `pip install 'dimswe[optax]'` (`[optax-precond]` for `shampoo`, `soap`) |
+
+Stopping differs between the backends, so the same `gtol` is not the same test everywhere:
+
+- With `tolerance: relative`, `gtol` is a fraction of the initial gradient in the backend's norm: its largest component for SciPy, its 2-norm for the others.
+- TAO and PyROL have no function-value test: they stop on `gtol`, `xtol` (their step test, for every method) and `maxiter`. A non-default `ftol` is reported as unused, and `result.yaml` records `ftol: null`.
+- optax's first-order methods are not monotone. They stop when the loss has not improved by `ftol` (relative) for `patience` iterations (`ftol: 0` switches that off), and return the **best** iterate.
+
+Each backend has its own section; only the selected backend's section may be given:
+
+```yaml
+optimizer:
+  backend: tao
+  method: bntr                          # bounded Newton trust region with Hessian-vector products
+  tao:
+    options: {tao_bnk_sval: 0.1}        # PETSc TAO options (not tao_type: that is optimizer.method)
+---
+optimizer:
+  backend: pyrol
+  method: trust-region
+  pyrol:
+    parameters: {Step: {Trust Region: {Initial Radius: 1.0}}}   # ROL ParameterList entries
+    parameter_file: null                # or a ROL YAML file, merged under the parameters
+---
+optimizer:
+  backend: optax
+  method: adam
+  gtol: 1.0e-6
+  ftol: 1.0e-10
+  optax:
+    learning_rate: 1.0e-3               # in the scaled variables (value / scale)
+    schedule: null                      # {name: <optax.schedules function>, kwargs: {...}} replaces it
+    clip_norm: null                     # clip the gradient to this global norm first
+    kwargs: {}                          # other keyword arguments of the method (b1, b2, ...)
+    partition:                          # per-segment transforms: coeffs, weights, ic-params, ic, or a
+      coeffs: {kwargs: {learning_rate: 1.0e-2}}   # segment name such as weights:<block>.weights
+    patience: null                      # iterations without an ftol improvement before stopping (default 20)
+```
+
+- **Parallel field controls.** `ic-field`, `coeffs+ic-field` (and steady `field` parameters) keep each rank's share of the field. SciPy and optax treat the vector as a whole and run on 1 rank only; on more ranks the job stops before it starts. TAO and PyROL work on the distributed vector, so run them with `bash workflows/optimize_params.sh 4 ...`. Coefficients, network weights and `ic-params` are the same on every rank, so every backend runs them on any number of ranks (SciPy and optax redundantly, with identical iterates). Set `OPENBLAS_NUM_THREADS=1` (and bind the ranks to cores when JAX networks are involved), so threads do not compete with the ranks. Setting `DIMSWE_CHECK_REPLICATED=1` makes every evaluation check that the replicated parameters agree on all ranks, which is what the MPI tests do (`tests/integration/test_optimizer_backends_mpi.py`).
+- **Network weights and weight decay.** `adamw`, and `shampoo`/`soap` with a nonzero `weight_decay` in `kwargs`, decay the weights themselves. They cannot be combined with `optimizer.weight_decay`, which would decay them twice. `shampoo` and `soap` precondition the network weights per layer and give every other parameter `adam`, unless `partition` says otherwise.
+- **Inner product.** `optimizer.inner_product: auto` gives the field variables, the initial state of `ic-field` and `coeffs+ic-field` and steady `field` parameters, the L2 inner product, with the lumped mass, instead of the Euclidean one of their dofs. Scalars and network weights keep the Euclidean one. It works with every backend: the factors `sqrt(|Omega| / m_i)` (`m_i` the lumped mass of dof `i`) multiply the scaling factors, so a backend's steps, its gradient (the L2 Riesz representative) and its `gtol` test (the L2 dual norm) no longer depend on the mesh, and a quasi-Newton method needs about the same number of iterations on a fine mesh as on a coarse one. It needs positive row sums of the mass matrix: DG0 and DG on Gauss-Legendre points (exact; the LP state at any order), P1/Q1 and spectral (Gauss-Lobatto-Legendre) elements. Other spaces are rejected when the job builds its problem: higher-order Lagrange on simplices, and H(div)/H(curl) spaces such as the CF velocity (RTCF), which have no lumped mass. `optimizer.inner_product: diagonal` covers those too: it uses the diagonal of the consistent mass matrix, `m_i = M_ii`, which is positive for every basis and spectrally equivalent to the mass on shape-regular meshes, so iteration counts again do not grow with the mesh. Where the mass matrix is diagonal (DG0, the LP state) `auto` and `diagonal` give the same factors; for the CF state use `diagonal`. The inner product is set once per job (not per stage), and the default `l2` keeps the previous behaviour.
+- `result.yaml` records `optimizer.backend`, the method actually used, and the backend's own result fields under `optimizer.backend_result` (for example `tao_reason`, or `best_iteration` for optax).
+
+### Multi-stage runs
+
+`optimizer.stages` chains optimizers on one problem, for example an optax Adam warm-up on network weights followed by TAO's `bntr` to polish:
+
+```yaml
+optimizer:
+  gtol: 1.0e-6              # top-level keys are the defaults of every stage
+  tolerance: relative
+  stages:
+    - {backend: optax, method: adam, maxiter: 200, optax: {learning_rate: 1.0e-3}}
+    - {backend: tao, method: bntr, maxiter: 50}
+```
+
+- Each stage is a full optimizer spec: the top-level keys merged with the stage's own. A stage may set `backend`, `method`, `gtol`, `ftol`, `maxiter`, `tolerance`, `use_hessp`, `use_bounds`, `xtol` and its backend's section. A top-level backend section is the default of every stage with that backend. `check_gradient`, `checkpoint`, `mass_inverse` and `weight_decay` describe the job's problem, so they are set once, at the top level.
+- Stages run in order on one problem, each starting where the previous one stopped (optax's best iterate, for example). The memo is kept, so a stage's first evaluation is free. Every stage runs, even after an earlier one converged; a converged stage then stops at once.
+- A relative `gtol` refers to the job's initial gradient in every stage, in that stage's norm (max-norm for SciPy, 2-norm for the others).
+- Every stage is validated for its own backend when the spec is loaded, and checked against the problem's layout before the job starts (an optax stage cannot run a distributed `ic-field` job), so a run never fails halfway for a reason known at the start.
+- Outputs: `history.csv` keeps one iteration sequence (each stage's start is not repeated) with a `stage` column. `result.yaml` gets `stages`, one entry per stage with its spec, `gtol_used`, `nit`, outcome, wall time and its own `nfev`, `njev`, `nhvp`; `optimizer.backend` and `optimizer.method` name the chain (`optax+tao`, `adam+bntr`), and the counts are the totals. Network weights are also written after each stage, as `weights/stage<k>__<block>.npz`. `compare_optimizers` labels such a job `<optimization>/optax:adam+tao:bntr`.
+- Example: `examples/optimize_nn_hamiltonian_adam_then_bntr.cfg`, which differs from `examples/optimize_nn_hamiltonian.cfg` only in its name and optimizer section.
+
 ### Targets
 
 | Target | What is optimized | Gradient | MPI |
 |---|---|---|---|
-| `coeffs` | forcing-term coefficients (`hyperviscosity.{s,c0}`, `threewayphysics.{gamma_r,qprecip,L}`) | adjoint | any rank count |
+| `coeffs` | forcing-term coefficients (`hyperviscosity.{s,c0}`, `threewayphysics.{gamma_r,qprecip,L}`), and the network weights of [learned components](#learned-components) | adjoint (weights: JAX vector-Jacobian products) | any rank count |
 | `ic-params` | numeric `initial-conditions.*` parameters (for example `ox`, `oy`) | adjoint, then UFL derivative of the IC expressions | any rank count |
-| `ic-field` | the full discrete initial state, starting from the analytic IC with the listed parameter values | adjoint | **1 rank only** |
+| `ic-field` | the full discrete initial state, starting from the analytic IC with the listed parameter values | adjoint | any rank count with `backend: tao` or `pyrol`; **1 rank only** with `scipy` or `optax` |
+| `coeffs+ic-field` | the coefficients and network weights of `coeffs` **and** the initial state of `ic-field`, together | adjoint (both parts) | as `ic-field` |
 
 For `ic-params`, the initial-condition expressions are rebuilt with the parameters as R-space Functions. The tangent `dx0/dp` is the projection of `ufl.derivative` of those expressions, and the parameter gradient is `(dx0/dp)^T dJ/dx0`. There are no finite differences. Only the prognostic variables depend on the parameters; coriolis and topography are fixed when the model is initialized.
 
@@ -385,7 +479,29 @@ Default bounds of `ic-params` parameters come from the initial condition (`PARAM
 
 Other parameters (positions, offsets, amplitudes) have no default bounds. Spec `bounds` must lie inside the defaults and replace them. `examples/optimize_ic_params_subsaturation.cfg` recovers the initial saturation from `examples/truth_subsaturation_sweep.cfg` with bounds `[0, 0.05]`.
 
-For `ic-field`, the optimization vector is the rank-local array of dofs, so the script refuses to run on more than one rank. The scaling is per variable (each dof divided by the largest magnitude of its variable in the truth).
+`ic-field` and `coeffs+ic-field` take bounds per state variable with the top-level `ic_bounds` key, for example a nonnegative depth:
+
+```yaml
+target: ic-field
+ic_bounds:                  # [lower, upper] on every dof of the variable; null = unbounded
+  h:  [0.0, null]
+```
+
+- The names must be state variables of the model (checked when the job builds its problem); the other variables are unbounded. `ic-params` bounds its parameters with `parameters.<name>.bounds` instead, so `ic_bounds` is only allowed with `ic-field` and `coeffs+ic-field` (where it bounds the state part; the coefficients keep their own bounds).
+- With `ic_bounds`, the target is bounded, and the usual method rules apply: SciPy `L-BFGS-B` or `trust-constr` (serial), TAO's bounded types (`blmvm`, `bnls`, `bntr`, ...) and PyROL `lbfgs`/`trust-region` (any rank count), optax's first-order methods (by projection). `method: null` picks the bounded default (TAO `blmvm`). Unbounded methods are rejected, as is `use_bounds: false`.
+- An initial guess outside the bounds is projected onto them, with a warning giving the number of dofs moved (`ic_bounds.projected_dofs` in `result.yaml`).
+- **What a dof bound guarantees.** The bounds act on dofs. That bounds the field pointwise only where the basis is nonnegative: P0, P1/Q1 Lagrange, and Bernstein coefficients. A higher-order nodal field can dip below a lower bound between its dofs. `result.yaml`'s `ic_bounds.variables.<name>` reports each bounded variable's dof `min`/`max`, how many dofs lie on each bound, and for densities the domain minima of the `<dens>_cellmean` and (on box cells) `<dens>_cellmin` diagnostics, so such a dip shows up.
+- Example: `examples/optimize_ic_field_tao_bounded.cfg` (TAO `blmvm`, `h >= 0`, on 4 ranks).
+
+`coeffs+ic-field` optimizes `[coefficients, network weights, initial state]` in one vector, for example a learned Hamiltonian together with an unknown initial state:
+
+- `parameters` takes both kinds of entries. Coefficient paths work as in `coeffs` (bounds, scale, fixed), and `initial-conditions.*` paths only seed the initial-state guess, as in `ic-field`. `networks` works as in `coeffs`. At least one free coefficient or trained network is required; otherwise use `ic-field`.
+- `ic_bounds` applies to the state part, `window.start_index` must be 0, and the losses are `final` or `trajectory`, per truth run.
+- The state is distributed, so SciPy and optax run it on 1 rank and TAO and PyROL on any rank count. optax's `partition` can give `coeffs`, `weights` and `ic` their own learning rates, and multi-stage runs work as usual.
+- Outputs: those of `coeffs` (parameter values, `weights/`, the cfgs) and of `ic-field` (`optimal_ic.h5`, `initial_guess_ic.h5`, `initial_guess_parameters`). `initial_gradient.segment_gradient_norms` gives the gradient norm of each part. `validate.py` re-applies both: the optimal coefficients and weights, and `optimal_ic.h5` as the initial state.
+- Example: `examples/optimize_nn_hamiltonian_ic_field_tao.cfg` (the learned-Hamiltonian twin with shifted vortices, TAO `blmvm`, `h >= 0`).
+
+For `ic-field`, the optimization vector is each rank's share of the dofs. TAO and PyROL work on that distributed vector; with SciPy or optax the script refuses to run on more than one rank. The scaling is per variable (each dof divided by the largest magnitude of its variable in the truth).
 
 ### Loss functions
 
@@ -421,9 +537,10 @@ Optimizer fields in `result.yaml`:
 
 | Field | Meaning |
 |---|---|
-| `optimizer.method`, `use_hessp`, `use_bounds`, `xtol`, ... | the resolved optimizer spec |
-| `optimizer.success`, `status`, `message` | scipy's outcome |
-| `optimizer.gtol_used` | the `gtol` passed to scipy (after `tolerance: relative`) |
+| `optimizer.backend`, `method`, `use_hessp`, `use_bounds`, `xtol`, ... | the resolved optimizer spec, with the method actually used (`method: null` resolves per backend) and `ftol: null` for TAO and PyROL |
+| `optimizer.success`, `status`, `message` | the backend's outcome |
+| `optimizer.gtol_used` | the `gtol` passed to the backend (after `tolerance: relative`) |
+| `optimizer.backend_result` | the backend's own result fields, when it has any (`tao_type`, `tao_reason`, `pyrol_method`, `optax_method`, `best_iteration`, ...) |
 | `optimizer.nit` | optimizer iterations |
 | `optimizer.nfev`, `njev`, `nhvp` | actual objective, gradient and Hessian-vector-product evaluations (repeated evaluations at the same point are not counted twice) |
 | `optimizer.hessp_used` | whether HVPs were passed to scipy (`use_hessp: null` resolves per method) |
@@ -570,10 +687,79 @@ With `--sweep`, under `<optimization-root>/plots/`:
 
 Run `plot_validation.sh` on one process; it reads whole checkpoints.
 
+## Learned components
+
+Models with learned components (`dimswe.ml`, Firedrake main with JAX only) are trained with the same workflow and the `coeffs` target. The learned components are:
+
+- `neural_hamiltonian`: a learned internal or potential energy, selected by `model.hamiltonian: tswe-nn` or `mtswe-nn`;
+- `neuralthreewayphysics`: learned condensation, evaporation and autoconversion rates, listed in `model.forcing_terms`.
+
+Their parameter vector is the named coefficients followed by the network weights. Two spec sections describe them:
+
+```yaml
+model_changes:                 # applied to the truth cfg, for optimization AND validation
+  overrides: {model.forcing_terms: [hyperviscosity, dg1limiter, neuralthreewayphysics]}
+  blocks:                      # whole cfg blocks to add (or replace), before the overrides
+    neuralthreewayphysics: {mode: residual, hidden: [16, 16], gamma_r: 0.001, qprecip: 0.0001, L: 9.0, treat_as_coeffs: true}
+networks:                      # optional: every active network is trained by default
+  neuralthreewayphysics: {scale: 1.0}   # {fixed: true} keeps the weights
+optimizer:
+  weight_decay: 1.0e-4         # optional (lambda/2) ||theta - theta0||^2 on the trained weights
+```
+
+- `model_changes` turn the truth cfg into the model being trained. The spec's `overrides` still apply to the optimization only, as before. `model_changes` are recorded in `result.yaml` and applied again by `validate.py`, since the validation runs must use the trained model.
+- `parameters` can list the coefficients of a learned block (for example `neuralthreewayphysics.L`, or `neural_hamiltonian.residual_scale`) like any coefficient. With trained networks, `parameters` may be empty or all fixed.
+- Network weights are unbounded. `networks.<block>.scale` sets their optimizer scaling.
+- Initial-condition targets keep the networks fixed.
+- **Every optimizer method works**, second-order ones included: the Hessian-vector products cover the network weights. Their weight part is a JAX vector-Jacobian product of the directional derivative of the adjoint-weighted residual. Weight decay adds `λ v` to the weight part of each product. An HVP costs one forward tangent sweep and one combined adjoint sweep, as for coefficients, plus the networks' third derivatives for a learned energy.
+
+Outputs, in addition to the usual ones:
+
+- `weights/initial__<block>.npz` and `weights/optimal__<block>.npz`: the weights, saved with the network configuration.
+- `initial_guess.cfg` and `optimal.cfg` set `<block>.weights_file` to them.
+- `result.yaml`:
+  - a `networks` section per block with the number of weights, whether they were trained, the files, and the norms of the weights and of their change;
+  - `model_changes`;
+  - `initial_gradient.network_gradient_norm`.
+- `history.csv`: `<block>.weights_norm` and `<block>.weights_change` columns instead of one column per weight.
+- `summary.csv`: a `<block>__weights_change` column.
+
+Coefficients of a block added by `model_changes` have no true value.
+
+**Twin experiments.**
+
+*Learned Hamiltonian.* The truth is the learned model itself with "teacher" weights: the residual network of `tswe-nn.cfg` with a random last layer, written by `make_teacher_weights.py`. The trained model starts from the analytic energy and can represent the truth exactly:
+
+```bash
+export DIMSWE_VENV=~/venv-firedrake-main
+bash workflows/make_teacher_weights.sh tswe-nn.cfg --block neural_hamiltonian --seed 11 --scale 1.0 \
+    --output runs/teachers/tswe-energy.npz
+bash workflows/run_pipeline.sh 4 workflows/examples/truth_nn_hamiltonian.cfg workflows/examples/optimize_nn_hamiltonian.cfg
+```
+
+*Learned physics.* `examples/optimize_nn_physics.cfg` fits the analytic `threewayphysics` truth sweep of `examples/truth_coeff_sweep.cfg` (L = 6, 9, 12). It uses `neuralthreewayphysics` in residual mode, training `L` together with a multiplicative correction of the rates:
+
+```bash
+bash workflows/run_pipeline.sh 4 workflows/examples/truth_coeff_sweep.cfg workflows/examples/optimize_nn_physics.cfg
+```
+
+**Offline pretraining.** `pretrain_nn.py` fits a fully learned component to the analytic model it replaces, pointwise at the quadrature points of truth states. This gives a warm start before the PDE-constrained optimization:
+
+- an `mlp` or `icnn` energy against `hS/2` (or `hS/2 + S b`) and its `h`, `S` derivatives (never the kinetic energy);
+- `rates`-mode physics against the analytic rates.
+
+Residual networks already start at the analytic model, so they are rejected.
+
+```bash
+bash workflows/pretrain_nn.sh 4 workflows/examples/pretrain_nn_hamiltonian.cfg
+```
+
+This writes `runs/pretrain/<pretrain_name>/weights.npz`, to use as the block's `weights_file`, and `pretrain.yaml` with the loss before and after.
+
 ## Changes to the DIMSWE package used by the workflow
 
-- `dimswe.optimize.ObservationL2Objective` compares with data at any set of steps within each block, with optional per-variable weights. The adjoint sweep adds `M^{-1} r_n` to the adjoint at every observation step. `L2Objective` is unchanged and remains the final-state special case.
-- `dimswe.optimize.ParametricInitialCondition` maps analytic initial-condition parameters to the discrete initial state, with UFL-derived tangents.
+- `dimswe.optimize_common.ObservationL2Objective` compares with data at any set of steps within each block, with optional per-variable weights. The adjoint sweep adds `M^{-1} r_n` to the adjoint at every observation step. `L2Objective` is unchanged and remains the final-state special case.
+- `dimswe.optimize_common.ParametricInitialCondition` maps analytic initial-condition parameters to the discrete initial state, with UFL-derived tangents.
 - `_ODEConstrainedOptimization.optimize` accepts `maxiter`, `bounds`, `scaling_factors`, `free_mask`, `ic_map`, `callback` and `return_result`, and supports `opt_type='ic-params'`. `reduced_problem` builds the scaled, reduced problem, and `taylor_test` checks its gradient.
 - Hessian-vector products (forward-over-adjoint, `petsc-opt.pdf` eq. 2.11):
   - `GeneralRK` and `LieSplittingIntegrator` gain `take_tangent_step` and `take_second_order_adjoint_step`, plus a coefficient direction (`set_coeff_direction`).
@@ -588,16 +774,15 @@ Run `plot_validation.sh` on one process; it reads whole checkpoints.
 
 - Truth and optimization must use the same resolution and discretization.
 - Coefficients must be R-space scalars (all current forcing-term coefficients are).
-- `ic-field` is serial only. `ic-params` and `coeffs` run with MPI.
+- `ic-field` and `coeffs+ic-field` run with MPI only with `backend: tao` or `pyrol`; with SciPy or optax they are serial only. `ic-params` and `coeffs` run with MPI with every backend.
 - Checkpoints that pair a saved state with the truth mesh (`optimal_ic.h5`) must be loaded with the MPI rank count that wrote them.
 - Every state of a training window is kept in memory, so keep `window.num_steps` modest. A Hessian-vector product also keeps the tangent state of every step, which doubles this.
-- Hessian-vector products are implemented for the explicit RK and LieSplit time steppers (DIRK and implicit RK are not implemented at all). Second-order methods other than `trust-constr` cannot be used with bounds.
+- Hessian-vector products are implemented for the explicit RK and LieSplit time steppers (DIRK and implicit RK are not implemented at all). Of SciPy's second-order methods only `trust-constr` takes bounds; TAO's `b*` Newton methods, `tron` and PyROL's `trust-region` do too.
 
 ## Notes
 
 - These scripts assume the Firedrake environment is activated through the provided shell wrappers.
 - The repository guidance says `runs/` holds generated data and should not be committed.
-<<<<<<< HEAD
 - The comparison workflow (`compare_runs.py`) is designed around comparing one quantity across multiple runs side-by-side; for truth-vs-optimized comparisons use `plot_validation.py`, which shares colour scales across panels.
 
 ## Elliptic convergence sweeps
@@ -689,7 +874,7 @@ target: coeffs
 truth: {runs: [runs/elliptic-kappa-truth], mode: per-run}
 parameters:
   elliptic.coefficients.kappa: {initial: 1.0, bounds: [0.1, 10.0], log: true}
-  elliptic.coefficients.mu:    {initial: 1.0, field: DG0, log: true}   # a DG0 field (serial only)
+  elliptic.coefficients.mu:    {initial: 1.0, field: DG0, log: true}   # a DG0 field (serial with SciPy; any rank count with TAO/PyROL)
 losses:
   - {type: steady, fields: [u]}
   - {type: steady, fields: [sigma, u], label: sigma-and-u, regularization: 1.0e-8}
@@ -697,6 +882,14 @@ losses:
 
 - Parameters are the elliptic coefficients `mu`, `kappa`, `c` (scalars in `R`, or `field: <space>`).
   `log: true` optimizes `log(coefficient)`; initial values and bounds are always in coefficient units.
+- A loss's `regularization` adds `0.5 * regularization * (m - m_ref)^2` for a scalar parameter, and the
+  L2 norm `0.5 * regularization * int (m - m_ref)^2 dx` for a field parameter (cell volumes as weights
+  for DG0; the lumped mass for another space), with `m_ref` the initial values (in `log` units for `log:
+  true`). **Behaviour change** (TODO-optimization-backends.md section 8.4): before, a field was
+  regularized by the plain sum of squares of its dofs, which weighs every cell alike and grows with
+  the number of cells; jobs with field parameters and a nonzero `regularization` now give different
+  results (for the same strength, divide the old value by a typical cell volume). Scalar-coefficient
+  jobs are unchanged.
 - The model is built from the truth cfg with the listed coefficients marked as parameters, so the
   source and boundary data are exactly those of the truth.
 - Only `truth.mode: per-run`; each truth run is its own inverse problem. Mixing elliptic and
@@ -707,6 +900,3 @@ losses:
 - Outputs per job are those of the time-dependent jobs (`optimize.cfg`, `history.csv`,
   `result.yaml`, `optimal.cfg`, `taylor-test.yaml` with `--check-gradient`), plus
   `optimal_coefficients.h5` when a field is optimized.
-=======
-- The comparison workflow (`compare_runs.py`) is designed around comparing one quantity across multiple runs side-by-side; for truth-vs-optimized comparisons use `plot_validation.py`.
->>>>>>> main

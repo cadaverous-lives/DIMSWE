@@ -13,6 +13,7 @@ import pytest
 from dimswe.elliptic import EllipticProblem
 from dimswe.meshes import family_elements
 from tests.conftest import make_elliptic_parameters
+from tests.upstream_issues import BDM_CUBE_REASON, finat_bdm_cube_assembly_broken
 
 FULL_DEGREE = {'CG', 'S', 'DG', 'DPC', 'N2curl', 'BDM', 'BDMCE', 'BDMCF'}
 
@@ -68,6 +69,11 @@ def cases():
             for k in range(dim + 1):
                 for bcs in BC_SETS[dim]:
                     marks = [pytest.mark.slow] if dim == 3 else []
+                    if family == 'S' and dim == 2 and k > 0:
+                        # k = 1, 2 use BDMCE/BDMCF, which a FInAT bug breaks (tests/upstream_issues.py);
+                        # not strict, as a kernel cache from before the bug can still let them pass
+                        marks.append(pytest.mark.xfail(finat_bdm_cube_assembly_broken(), reason=BDM_CUBE_REASON,
+                                                       strict=False))
                     case_name = "-".join([family, str(dim) + "D", "r" + str(order), cx or "", "k" + str(k), bcs])
                     params.append(pytest.param(family, dim, order, ns, cx, k, bcs, marks=marks, id=case_name))
     return params

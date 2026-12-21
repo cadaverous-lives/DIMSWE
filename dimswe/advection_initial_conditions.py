@@ -139,7 +139,7 @@ def _vector(values):
 def _scalar(value):
     """A cfg number as a float, or a UFL expression unchanged.
 
-    IC-parameter optimization (dimswe.optimize.ParametricInitialCondition) replaces numeric
+    IC-parameter optimization (dimswe.optimize_common.ParametricInitialCondition) replaces numeric
     initial-conditions keys by R-space Functions; those must stay symbolic so that the initial
     condition can be differentiated with respect to them.
     """

@@ -1,0 +1,5 @@
+Source: https://github.com/google-research/google-research.git scalable_shampoo/optax
+Commit: cd1487a47bbe6d08ab025cd7a522ca3da0c79a58
+License: Apache-2.0 (see the file headers)
+Patch: every jnp.float32 replaced by _state_dtype() (float64 under jax_enable_x64); replacements {'distributed_shampoo.py': 45, 'quantization_utils.py': 3}; the import of quantization_utils made relative
+Produced by dimswe/third_party/patch_shampoo.py

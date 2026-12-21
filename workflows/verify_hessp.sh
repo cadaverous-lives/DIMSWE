@@ -35,7 +35,8 @@ case "$FROM" in
   plumbing) FROM=1 ;; taylor) FROM=2 ;; reporting) FROM=3 ;; end-to-end) FROM=4 ;; workflow) FROM=5 ;;
 esac
 
-source ~/venv-firedrake/bin/activate
+# DIMSWE_VENV selects another environment, e.g. DIMSWE_VENV=~/venv-firedrake-main for learned components
+source "${DIMSWE_VENV:-$HOME/venv-firedrake}/bin/activate"
 
 # stage <number> <name>: print a header and return success if the stage should run
 stage() {

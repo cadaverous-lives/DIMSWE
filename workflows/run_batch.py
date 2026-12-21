@@ -192,6 +192,20 @@ def collect_error_text(local_error_text: str | None) -> str | None:
     return None
 
 
+def shared_meshes(dry_run: bool) -> Any:
+    """Return the context in which the batch builds its models: dimswe.meshes.reuse_meshes().
+
+    A dry run builds no model, so it gets a null context and does not import Firedrake.
+    """
+    if dry_run:
+        import contextlib
+
+        return contextlib.nullcontext()
+    from dimswe.meshes import reuse_meshes
+
+    return reuse_meshes()
+
+
 def main() -> None:
     """Execute all requested runs."""
     args = parse_args()
@@ -203,36 +217,40 @@ def main() -> None:
 
     failures = []
     stop_after_failure = False
-    for run_spec in run_specs:
-        run_info, run_directory = prepare_run(
-            run_spec["cfg_path"],
-            run_spec["run_name"],
-            run_spec["run_directory"],
-            run_spec["parameter_values"],
-            run_spec["source"],
-        )
-        checkpoint_path = Path(run_info["parameters"]["output"]["outfile_name"] + ".h5")
-        decision = prepare_execution_decision(checkpoint_path, args.skip_existing, stop_after_failure)
-        if decision["action"] == "stop":
-            break
-        if decision["action"] == "skip":
-            root_print(f"Skipping existing run {run_spec['run_name']}: {decision['reason']}")
+    # one mesh per distinct mesh configuration for the whole batch: in parallel, separately built
+    # meshes need not be distributed in the same way, and the truth runs of a joint optimization
+    # must share their layout (dimswe.meshes.reuse_meshes)
+    with shared_meshes(args.dry_run):
+        for run_spec in run_specs:
+            run_info, run_directory = prepare_run(
+                run_spec["cfg_path"],
+                run_spec["run_name"],
+                run_spec["run_directory"],
+                run_spec["parameter_values"],
+                run_spec["source"],
+            )
+            checkpoint_path = Path(run_info["parameters"]["output"]["outfile_name"] + ".h5")
+            decision = prepare_execution_decision(checkpoint_path, args.skip_existing, stop_after_failure)
+            if decision["action"] == "stop":
+                break
+            if decision["action"] == "skip":
+                root_print(f"Skipping existing run {run_spec['run_name']}: {decision['reason']}")
+                COMM.barrier()
+                continue
+            try:
+                execute_run(run_info, run_directory, args.dry_run)
+            except Exception as exc:  # pragma: no cover - defensive error reporting
+                error_text = str(exc)
+            else:
+                error_text = None
+            error_text = collect_error_text(error_text)
+            if error_text is not None:
+                failures.append((run_spec["run_name"], error_text))
+                root_print(f"Run failed: {run_spec['run_name']}: {error_text}")
+                stop_after_failure = args.fail_fast
+                COMM.barrier()
+                continue
             COMM.barrier()
-            continue
-        try:
-            execute_run(run_info, run_directory, args.dry_run)
-        except Exception as exc:  # pragma: no cover - defensive error reporting
-            error_text = str(exc)
-        else:
-            error_text = None
-        error_text = collect_error_text(error_text)
-        if error_text is not None:
-            failures.append((run_spec["run_name"], error_text))
-            root_print(f"Run failed: {run_spec['run_name']}: {error_text}")
-            stop_after_failure = args.fail_fast
-            COMM.barrier()
-            continue
-        COMM.barrier()
 
     if failures:
         raise RuntimeError(f"{len(failures)} run(s) failed: {failures}")

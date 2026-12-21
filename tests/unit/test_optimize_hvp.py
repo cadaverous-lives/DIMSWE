@@ -17,7 +17,7 @@ positive curvature at the truth.
 import numpy as np
 import pytest
 
-from dimswe.optimize import ParametricInitialCondition
+from dimswe.optimize_common import ParametricInitialCondition
 
 from tests.gradient_helpers import (
     assert_repeatable,

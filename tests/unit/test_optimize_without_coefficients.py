@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import yaml
 
-from dimswe.optimize import ParametricInitialCondition, taylor_test
+from dimswe.optimize_common import ParametricInitialCondition, taylor_test
 
 from tests.gradient_helpers import (
     DEFAULT_CFG,

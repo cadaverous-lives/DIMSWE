@@ -16,7 +16,8 @@ TRUTH_CFG="$2"
 OPTIMIZE_CFG="$3"
 SKIP_TRUTH="${4:-}"
 
-source ~/venv-firedrake/bin/activate
+# DIMSWE_VENV selects another environment, e.g. DIMSWE_VENV=~/venv-firedrake-main for learned components
+source "${DIMSWE_VENV:-$HOME/venv-firedrake}/bin/activate"
 
 if [ "$SKIP_TRUTH" != "--skip-truth" ]; then
   # step 1: truth data

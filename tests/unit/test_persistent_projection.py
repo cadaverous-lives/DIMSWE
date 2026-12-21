@@ -56,7 +56,7 @@ def assert_close(actual, expected, label):
 
 
 def test_ic_map_projections_match_firedrake_project_at_several_points(setup):
-    from dimswe.optimize import ParametricInitialCondition
+    from dimswe.optimize_common import ParametricInitialCondition
 
     ic_map = ParametricInitialCondition(setup.model, setup.parameters, PARAM_NAMES, cache=False)
     rng = np.random.default_rng(31)
@@ -90,7 +90,7 @@ def test_ic_map_projections_match_firedrake_project_at_several_points(setup):
 
 def test_iterative_projection_parameters_keep_firedrake_project(setup):
     from dimswe.assembly import PersistentProjector
-    from dimswe.optimize import ParametricInitialCondition
+    from dimswe.optimize_common import ParametricInitialCondition
 
     ic_map = ParametricInitialCondition(setup.model, setup.parameters, PARAM_NAMES, cache=False)
     ic_map.set_param_values(ic_map.get_initial_values(setup.parameters))

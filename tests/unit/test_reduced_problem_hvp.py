@@ -8,7 +8,7 @@ scatter of free entries). No model runs are involved.
 import numpy as np
 import pytest
 
-from dimswe.optimize import ReducedProblem
+from dimswe.optimize_common import ReducedProblem
 
 N = 6
 

@@ -1,0 +1,58 @@
+name: Choose the kernel compile target
+description: >
+  Compile Firedrake kernels for x86-64-v3 instead of -march=native where that is safe, so one
+  compiled-kernel cache serves every hosted runner, and report the target for the cache key.
+
+# PyOP2 (Firedrake release) and pyop3 (Firedrake main) compile kernels with -march=native, and the
+# cached kernel files are not named by CPU. A kernel compiled on a runner with newer instructions
+# (AVX-512, say) and restored on an older one dies with SIGILL (PETSc error 59, "Caught signal
+# number 4 Illegal instruction"). Hosted runners vary in CPU, so keying the cache by CPU (as before)
+# left many jobs without a cache, and kernel compilation is most of a cold run's time.
+#
+# Instead, kernels are compiled for x86-64-v3 (AVX2/FMA, which every current hosted runner has):
+# the extra-flags variable is appended after -march=native, and with GCC the later -march wins.
+# The compiler flags are part of each kernel's cache hash, so kernels built with other flags are
+# never mixed in. If the CPU lacks an x86-64-v3 feature, or the compiler does not let the later
+# -march win (checked by comparing its target options), the job keeps -march=native and gets a
+# per-CPU target name, as before.
+
+inputs:
+  firedrake:
+    description: "Which Firedrake image the job runs: 'release' (PyOP2) or 'main' (pyop3)."
+    required: true
+
+outputs:
+  target:
+    description: "'x86-64-v3', or 'native-<hash of the CPU flags>' when the portable target is not used."
+    value: ${{ steps.choose.outputs.target }}
+
+runs:
+  using: composite
+  steps:
+    - id: choose
+      shell: bash
+      run: |
+        cpu_flags=$(grep -m1 '^flags' /proc/cpuinfo)
+        # The C compiler PETSc was configured with is the one that builds the kernels.
+        cc=$(python3 -c "import petsctools; print(petsctools.get_petscvariables()['CC'])" 2>/dev/null || echo cc)
+        portable=yes
+        for feature in avx avx2 bmi1 bmi2 f16c fma abm movbe xsave; do
+          grep -qw "$feature" <<< "$cpu_flags" || portable=no
+        done
+        if [ "$portable" = yes ]; then
+          want=$($cc -march=x86-64-v3 -Q --help=target 2>/dev/null || true)
+          got=$($cc -march=native -march=x86-64-v3 -Q --help=target 2>/dev/null || true)
+          if [ -z "$want" ] || [ "$want" != "$got" ]; then portable=no; fi
+        fi
+        if [ "$portable" = yes ]; then
+          # pyop3 (main) renamed PYOP2_CFLAGS to PYOP3_EXTRA_CFLAGS (and warns about the old name).
+          if [ "${{ inputs.firedrake }}" = main ]; then prefix=PYOP3_EXTRA_; else prefix=PYOP2_; fi
+          echo "${prefix}CFLAGS=-march=x86-64-v3" >> "$GITHUB_ENV"
+          echo "${prefix}CXXFLAGS=-march=x86-64-v3" >> "$GITHUB_ENV"
+          target=x86-64-v3
+        else
+          target=native-$(md5sum <<< "$cpu_flags" | cut -c1-12)
+        fi
+        # The CPU model explains much of the run-to-run variation in test times between jobs.
+        echo "Kernel target: $target (compiler: $cc; CPU:$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2))"
+        echo "target=$target" >> "$GITHUB_OUTPUT"

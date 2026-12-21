@@ -186,6 +186,41 @@ def test_exterior_upwind_trace_with_switch():
     assert assemble((exterior_upwind_trace(a, a_ext, v, n, switch) - expected) ** 2 * ds) < 1e-28
 
 
+@pytest.mark.parametrize("kind", ['tanh', 'algebraic'])
+def test_smooth_switch_derivatives_are_finite_at_large_normal_velocities(kind):
+    """First and second velocity derivatives of the smooth switch stay finite for |v . n| >> delta.
+
+    UFL writes the derivative of tanh(y) with cosh(y) and cosh(2 y), which overflow to inf / inf =
+    NaN for |y| > ~710: with the default width 1e-2 every adjoint and HVP through an upwinded term
+    was NaN above |v . n| ~ 7. The clamped tanh switch (dg_forms.TANH_CLAMP) keeps them finite and
+    equal to the exact values, which are ~0 (sech^2 is exponentially small, the algebraic slope
+    delta^2 / |y|^3 small) at |v . n| = 10, 1000 widths. Complements
+    test_tanh_switch_derivative_is_finite_at_large_speeds with the second derivative (which the
+    HVPs need) and the algebraic switch.
+    """
+    from firedrake import derivative
+    from ufl.algorithms import expand_derivatives
+    mesh, spaces = periodic_mesh_and_spaces(1, simplicial=False)
+    n = FacetNormal(mesh)
+    R = FunctionSpace(mesh, 'R', 0)
+    direction = Function(R).assign(1.0)
+    a = random_dg_field(spaces, True, numpy.random.default_rng(5))
+    jump_sq = assemble((a('+') - a('-')) ** 2 * dS)
+    switch = UpwindSwitch(1.0, kind, 1e-2)
+    for speed_value in (10.0, -10.0, 1e3):
+        speed = Function(R).assign(speed_value)
+        trace = upwind_trace(a, speed, n, switch)
+        # far from stagnation the trace is the sign-switch (upwind) trace
+        upwind = upwind_trace(a, speed, n, UpwindSwitch(1.0, 'sign'))
+        assert assemble((trace - upwind) ** 2 * dS) < 1e-12 * jump_sq
+        first = expand_derivatives(derivative(trace, speed, direction))
+        second = expand_derivatives(derivative(first, speed, direction))
+        for slope in (first, second):
+            value = assemble(slope ** 2 * dS)
+            assert numpy.isfinite(value)
+            assert value < 1e-6 * jump_sq / 1e-2 ** 2
+
+
 def test_upwind_switch_validation():
     """Unknown switches and non-positive widths are rejected; the cfg defaults are tanh with width 1e-2."""
     with pytest.raises(ValueError):

@@ -17,6 +17,7 @@ from workflows.compare_optimizers import (
     COMPARISON_YAML,
     TABLE_COLUMNS,
     collect_comparison_rows,
+    comparison_summary,
     comparison_row,
     format_comparison_table,
     write_comparison,
@@ -25,7 +26,7 @@ from workflows.optimize_params import DEFAULT_OPTIMIZER, optimizer_summary
 
 
 def write_job(root, job_name, method, counts, final_loss, initial_loss=2.0, seconds=10.0, nit=5,
-              success=True, hessp_used=None, target="ic-params"):
+              success=True, hessp_used=None, target="ic-params", backend="scipy"):
     """Write <root>/<job_name>/result.yaml for a finished job and return the job directory.
 
     counts is (nfev, njev, nhvp). The optimizer section is built with optimizer_summary, exactly
@@ -34,10 +35,12 @@ def write_job(root, job_name, method, counts, final_loss, initial_loss=2.0, seco
     nfev, njev, nhvp = counts
     if hessp_used is None:
         hessp_used = nhvp > 0
-    spec = {**DEFAULT_OPTIMIZER, "method": method}
+    # a multi-stage job's section is the last stage's, with the chain's backends and methods
+    spec = {**DEFAULT_OPTIMIZER, "method": method.split("+")[-1], "backend": backend.split("+")[-1]}
     scipy_result = SimpleNamespace(success=success, status=0 if success else 1, message="done", nit=nit,
                                    hessp_used=hessp_used)
     optimizer = optimizer_summary(spec, scipy_result, SimpleNamespace(nfev=nfev, njev=njev, nhvp=nhvp), gtol=1.0e-8)
+    optimizer.update(backend=backend, method=method)
     result = {
         "job_name": job_name, "target": target, "loss_label": job_name.split("__")[-1],
         "truth_runs": [job_name.split("__")[0]], "optimizer": optimizer,
@@ -147,13 +150,13 @@ def test_write_comparison_saves_csv_and_yaml(paired_roots, tmp_path):
     final = summary["problems"]["ic-params:ox-0.1__final"]
     assert [job["method"] for job in final["jobs"]] == ["L-BFGS-B", "Newton-CG"]
     assert final["best"] == {
-        "lowest_final_loss": ["doublevortex-params-newton-cg/Newton-CG"],
-        "fewest_gradients": ["doublevortex-params-newton-cg/Newton-CG"],
-        "shortest_time": ["doublevortex-params-newton-cg/Newton-CG"],
+        "lowest_final_loss": ["doublevortex-params-newton-cg/scipy:Newton-CG"],
+        "fewest_gradients": ["doublevortex-params-newton-cg/scipy:Newton-CG"],
+        "shortest_time": ["doublevortex-params-newton-cg/scipy:Newton-CG"],
     }
     trajectory = summary["problems"]["ic-params:ox-0.1__trajectory-4"]
-    assert trajectory["best"]["lowest_final_loss"] == ["doublevortex-params/L-BFGS-B"]
-    assert trajectory["best"]["shortest_time"] == ["doublevortex-params/L-BFGS-B"]
+    assert trajectory["best"]["lowest_final_loss"] == ["doublevortex-params/scipy:L-BFGS-B"]
+    assert trajectory["best"]["shortest_time"] == ["doublevortex-params/scipy:L-BFGS-B"]
 
 
 def test_write_comparison_handles_jobs_with_different_parameters(tmp_path):
@@ -255,7 +258,7 @@ def test_compare_optimizers_wrapper_runs_the_module_without_mpi():
     wrapper = (WORKFLOWS_DIR / "compare_optimizers.sh").read_text(encoding="utf-8")
     assert 'python -m workflows.compare_optimizers "$@"' in wrapper
     assert "mpiexec" not in wrapper
-    assert "source ~/venv-firedrake/bin/activate" in wrapper
+    assert 'source "${DIMSWE_VENV:-$HOME/venv-firedrake}/bin/activate"' in wrapper
 
 
 def test_verification_script_runs_existing_tests_and_examples():
@@ -381,3 +384,35 @@ def test_baseline_script_runs_both_methods_and_checks_the_baseline():
     for text in ("optimize_ic_params.cfg", "optimize_ic_params_newton_cg.cfg", "--save-baseline", "--check-baseline",
                  "workflows/baselines/doublevortex-params.yaml", "--skip-existing"):
         assert text in script, text
+
+
+def test_rows_and_rankings_name_the_backend(tmp_path):
+    """Jobs of different backends solving one problem are told apart by '<optimization>/<backend>:<method>'."""
+    write_job(tmp_path / "nn", "j__final", "L-BFGS-B", (30, 30, 0), final_loss=2.0e-6)
+    write_job(tmp_path / "nn-tao", "j__final", "bntr", (8, 8, 40), final_loss=1.0e-6, backend="tao")
+    rows = collect_comparison_rows([str(tmp_path / "nn"), str(tmp_path / "nn-tao")])
+    assert [(row["backend"], row["method"]) for row in rows] == [("scipy", "L-BFGS-B"), ("tao", "bntr")]
+    # TAO has no function-value test, so its ftol is recorded as null
+    tao_result = load_yaml(tmp_path / "nn-tao" / "j__final" / "result.yaml")
+    assert tao_result["optimizer"]["backend"] == "tao" and tao_result["optimizer"]["ftol"] is None
+    best = comparison_summary(rows)["problems"]["ic-params:j__final"]["best"]
+    assert best["lowest_final_loss"] == ["nn-tao/tao:bntr"]
+    assert best["fewest_gradients"] == ["nn-tao/tao:bntr"]
+
+
+def test_rows_of_results_written_before_backends_are_scipy(tmp_path):
+    job_dir = write_job(tmp_path / "old", "j__final", "L-BFGS-B", (5, 5, 0), final_loss=1.0)
+    result = load_yaml(job_dir / "result.yaml")
+    del result["optimizer"]["backend"]
+    dump_yaml(to_builtin(result), job_dir / "result.yaml")
+    row, = collect_comparison_rows([str(tmp_path / "old")])
+    assert (row["backend"], row["method"]) == ("scipy", "L-BFGS-B")
+
+
+def test_multi_stage_jobs_are_labelled_by_their_chain(tmp_path):
+    """A chained run records 'optax+tao' / 'adam+bntr' and is labelled stage by stage (section 8.1)."""
+    write_job(tmp_path / "chain", "j__final", "adam+bntr", (40, 40, 25), final_loss=1.0e-8, backend="optax+tao")
+    write_job(tmp_path / "single", "j__final", "bntr", (12, 12, 60), final_loss=2.0e-8, backend="tao")
+    rows = collect_comparison_rows([str(tmp_path / "chain"), str(tmp_path / "single")])
+    best = comparison_summary(rows)["problems"]["ic-params:j__final"]["best"]
+    assert best["lowest_final_loss"] == ["chain/optax:adam+tao:bntr"]

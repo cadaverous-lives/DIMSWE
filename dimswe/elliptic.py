@@ -674,7 +674,8 @@ class EllipticProblem():
         # Zero the rhs on the constrained dofs (the correction w_0 vanishes there).
         for index, bcs in ((self.sigma_index, hom_sigma), (self.u_index, hom_u)):
             for bc in bcs:
-                self._block(rhs, index).dat.data[bc.nodes] = 0.0
+                # bc.nodes includes halo nodes in parallel, which dat.data (owned only) cannot index
+                self._block(rhs, index).dat.data_with_halos[bc.nodes] = 0.0
         u_rhs_index = None if self.num_blocks == 1 else self.u_index
         _, self.p_coefficients = project_rhs_orthogonal_to_harmonic(rhs, self.harmonic, u_index=u_rhs_index,
                                                                      measure=self.dx,
@@ -731,7 +732,8 @@ class EllipticProblem():
         for index, bcs in ((self.sigma_index, self._homogeneous(self.bcs_sigma)),
                            (self.u_index, self._homogeneous(self.bcs_u))):
             for bc in bcs:
-                self._block(rhs, index).dat.data[bc.nodes] = 0.0
+                # bc.nodes includes halo nodes in parallel, which dat.data (owned only) cannot index
+                self._block(rhs, index).dat.data_with_halos[bc.nodes] = 0.0
         result = Function(self.W, name=name)
         if self.num_harmonic > 0 and self.config.harmonic_constraint == 'nullspace':
             u_rhs_index = None if self.num_blocks == 1 else self.u_index

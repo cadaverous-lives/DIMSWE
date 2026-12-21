@@ -98,6 +98,17 @@ class OperatorBase():
         """
         return [], []
 
+    def get_network_weights(self):
+        """Return ``(name, Function)`` pairs for the network weights this operator trains.
+
+        Each Function lives on a vector Real space (dimswe.ml.weights) and is a vector operand of
+        the operator's ``PointwiseJaxOperator`` instances. The weights are optimized together with the
+        scalar coefficients (Dynamics.get_parameter_size), but their gradient comes from a JAX
+        vector-Jacobian product rather than a UFL derivative, since Firedrake has no Argument on a
+        vector Real space (plans/jax-nn-plan.md section 3). Returns an empty list by default.
+        """
+        return []
+
     def get_spacelist(self):
         """Return the function spaces corresponding to ``get_aux_vars_list()``.
 

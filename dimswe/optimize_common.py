@@ -1,17 +1,28 @@
-"""ODE-constrained and steady-state optimization for the DIMSWE system.
+"""Backend-neutral layer of DIMSWE's PDE-constrained optimization.
 
 The main entry points are ``Lagrangian_ODEConstrainedOptimization`` (discrete adjoint gradient
 and Hessian-vector products for time-dependent problems) and
 ``SteadyStateConstrainedOptimization`` (second-order-adjoint Hessian-vector products for
 elliptic problems). Both wrap their objective/gradient/HVP in a ``ReducedProblem`` that
-handles scaling, free masks and bounds for use with ``scipy.optimize.minimize``.
+handles scaling, free masks and bounds. Also here: the trajectory helpers, the objectives,
+``ParametricInitialCondition`` (initial-condition parameters to initial state),
+``taylor_test`` and the checkpoint modes.
+
+Nothing in this module depends on an optimizer library. The optimizer backends live in their
+own modules (today ``dimswe.optimize_scipy``, for ``scipy.optimize.minimize``); the drivers'
+``optimize`` methods import the backend lazily (TODO-optimization-backends.md section 2).
 """
+import dataclasses
+import importlib
+import math
+import os
+import time
+
 from firedrake import assemble, inner, norm, LinearVariationalProblem, LinearVariationalSolver, Constant, derivative, split
 import numpy as np
-from .numpy_helpers import set_mixed_function_from_flattened_array, create_flattened_numpy_arr_from_mixed_function
-import scipy as sp
+from .numpy_helpers import (set_mixed_function_from_flattened_array, create_flattened_numpy_arr_from_mixed_function,
+                            create_global_numpy_arr_from_mixed_function)
 from .profiling import region, timed
-
 def create_states(model, nsteps):
     """Allocate storage for a discrete trajectory of nsteps+1 states and their time levels.
 
@@ -65,7 +76,7 @@ def compute_states_and_tangents(xns, tns, wns, timestepper, nsteps, dt, x0, w0, 
 
     x0 is the [x, aux] start state as for compute_states, w0 the x-space start tangent (a
     Function, or None for zero, as for coefficient-only directions), and t0 the start time. The
-    coefficient direction must already be set on the timestepper with set_numpy_coeff_direction.
+    parameter direction must already be set on the timestepper with set_numpy_parameters_direction.
     take_tangent_step also writes the forward update, so the states cost no extra forward solves.
     With checkpoint_prefix, step n restores its stage values from the slot
     (checkpoint_prefix, n) stored by compute_states instead of solving them,
@@ -254,22 +265,74 @@ class ObservationL2Objective(_Objective):
         return loss_form, source_form
 
 
+@dataclasses.dataclass(frozen=True)
+class Segment:
+    """One part of a ReducedProblem's full parameter vector, for layout and reporting.
+
+    The full vector is the concatenation of its segments, in order (TODO-optimization-backends.md
+    section 3.2). A replicated segment holds the same values on every rank (scalar coefficients,
+    network weights, initial-condition parameters); a distributed segment holds this rank's share
+    of a field (initial states, steady DG0 fields), so its size differs between ranks.
+
+    Attributes:
+        name: unique label, for example 'coeffs', 'weights:<owner>.<name>', 'ic:0', 'ic-params'.
+        kind: what the values are: 'coeffs', 'weights', 'ic', 'ic-params', 'steady-R',
+            'steady-field' or 'parameters' (unspecified).
+        size: number of entries of the full vector on this rank.
+        distributed: True if the entries are this rank's share of a distributed vector.
+        unravel: for a network's weights, the function mapping its flat weights to the layer
+            arrays (PointwiseNetwork.unravel), or None; used by optimizers that precondition
+            per weight matrix (optax shampoo and soap, section 7.6).
+    """
+    name: str
+    kind: str
+    size: int
+    distributed: bool = False
+    unravel: object = dataclasses.field(default=None, compare=False)
+
+
+def _env_flag(name):
+    """True if the environment variable name is set to 1/true/yes (case-insensitive)."""
+    return os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes')
+
+
 class ReducedProblem():
-    """Wrap a full-space objective/gradient pair into the reduced, scaled space seen by scipy.
+    """Wrap a full-space objective/gradient pair into the reduced, scaled space seen by an optimizer.
 
     The optimizer variables are z = x[free] / scale[free]; entries of x outside free_mask stay at
     their initial values. fun and jac are memoized on the last evaluated point, so evaluating the
     initial point (or the point reported to a callback) does not trigger extra model runs.
 
     If full_hessp(x_full, v_full) is given, hessp(z, p) provides reduced Hessian-vector products
-    for second-order scipy methods. With x = P S z + x_fixed (P scatters free entries, S the free
+    for second-order methods. With x = P S z + x_fixed (P scatters free entries, S the free
     scaling), the reduced Hessian is S P^T H_full P S, so hessp maps p to the full direction
     v_full = P S p (zero on fixed entries) and returns (H_full v_full)[free] * scale[free]. HVP
     calls are counted in nhvp, separately from nfev and njev, and are not memoized, since
-    scipy calls hessp with a new direction each time.
+    optimizers call hessp with a new direction each time.
+
+    Parallel layout (TODO-optimization-backends.md section 3.2): the full vector is a list of
+    Segments, each replicated (the same on every rank) or distributed (this rank's share). With an
+    MPI communicator comm of more than one rank, global_dot, global_norm, global_max_abs and
+    segment_norms count every replicated entry once and sum the distributed ones over the ranks.
+    When some segment is distributed, the memo's "same point?" test is also reduced over the
+    ranks (collective memo, section 3.3), so all ranks take the same, collective, path. Without
+    comm (or on one rank) every reduction is local, which is the serial behaviour.
+
+    Args:
+        full_fun: full-space objective, x_full -> float.
+        full_jac: full-space gradient, x_full -> array like x_full.
+        x0_full: initial full parameter vector (this rank's entries).
+        free_mask: boolean array, True for optimized entries (default: all).
+        scaling_factors: positive array; z = x / scale on free entries (default: ones).
+        bounds: (lb, ub) pair of full-length arrays, or None.
+        full_hessp: optional full-space Hessian-vector product, (x_full, v_full) -> array.
+        comm: optional mpi4py communicator of the mesh; None means serial.
+        segments: optional list of Segment, whose sizes add up to len(x0_full); default one
+            replicated segment named 'parameters'.
     """
 
-    def __init__(self, full_fun, full_jac, x0_full, free_mask=None, scaling_factors=None, bounds=None, full_hessp=None):
+    def __init__(self, full_fun, full_jac, x0_full, free_mask=None, scaling_factors=None, bounds=None, full_hessp=None,
+                 comm=None, segments=None):
         self.full_fun = full_fun
         self.full_jac = full_jac
         self.full_hessp = full_hessp
@@ -279,7 +342,12 @@ class ReducedProblem():
         self.scale = np.ones(n) if scaling_factors is None else np.array(scaling_factors, dtype=float)
         if self.free_mask.shape != (n,) or self.scale.shape != (n,):
             raise ValueError('free_mask and scaling_factors must match the size of the initial guess')
-        if not np.any(self.free_mask):
+        self._set_layout(comm, segments)
+        # a distributed segment may have no free entry on some rank, so count free entries globally
+        free_somewhere = bool(np.any(self.free_mask))
+        if self.is_distributed:
+            free_somewhere = any(self.comm.allgather(free_somewhere))
+        if not free_somewhere:
             raise ValueError('at least one parameter must be free')
         if np.any(self.scale[self.free_mask] <= 0):
             raise ValueError('scaling factors must be positive')
@@ -290,6 +358,123 @@ class ReducedProblem():
         self.nhvp = 0
         self._fun_cache = None
         self._jac_cache = None
+        # debug check of replicated values (check_replicated), off unless asked for
+        self.check_replicated_values = _env_flag('DIMSWE_CHECK_REPLICATED')
+
+    # --- layout ------------------------------------------------------------------------------
+
+    def _set_layout(self, comm, segments):
+        """Store comm and segments, and index the reduced vector z by segment.
+
+        Sets segments, comm, rank, is_parallel, is_distributed, the slice of z belonging to
+        each segment (_reduced_slices) and a mask of the z entries in distributed segments.
+        """
+        n = self.x0_full.size
+        if segments is None:
+            segments = [Segment('parameters', 'parameters', n, False)]
+        segments = tuple(segments)
+        if sum(int(seg.size) for seg in segments) != n:
+            raise ValueError('segment sizes ' + str([seg.size for seg in segments]) + ' do not add up to the '
+                             + str(n) + ' entries of the initial guess')
+        names = [seg.name for seg in segments]
+        if len(set(names)) != len(names):
+            raise ValueError('segment names must be unique, got ' + str(names))
+        self.segments = segments
+        self.comm = comm
+        self.rank = 0 if comm is None else int(comm.rank)
+        self.is_parallel = comm is not None and comm.size > 1
+        # reductions and the collective memo are needed only when ranks hold different values
+        self.is_distributed = self.is_parallel and any(seg.distributed for seg in segments)
+        # z holds the free entries in full-vector order, so each segment is a contiguous slice of z
+        self._reduced_slices = {}
+        self._distributed_z = np.zeros(int(np.count_nonzero(self.free_mask)), dtype=bool)
+        start_full = start_z = 0
+        for seg in segments:
+            nfree = int(np.count_nonzero(self.free_mask[start_full:start_full + seg.size]))
+            self._reduced_slices[seg.name] = slice(start_z, start_z + nfree)
+            self._distributed_z[start_z:start_z + nfree] = seg.distributed
+            start_full += seg.size
+            start_z += nfree
+
+    def segment_slices(self):
+        """Return {segment name: slice of the reduced vector z} for this rank's entries."""
+        return dict(self._reduced_slices)
+
+    def global_dot(self, a, b):
+        """Dot product of two reduced vectors over all ranks (replicated entries counted once)."""
+        a = np.asarray(a, dtype=float)
+        b = np.asarray(b, dtype=float)
+        if not self.is_distributed:
+            return float(np.dot(a, b))
+        dist = self._distributed_z
+        local = float(np.dot(a[dist], b[dist]))
+        return float(np.dot(a[~dist], b[~dist])) + float(self.comm.allreduce(local))
+
+    def global_norm(self, a):
+        """2-norm of a reduced vector over all ranks (replicated entries counted once)."""
+        return math.sqrt(max(self.global_dot(a, a), 0.0))
+
+    def global_max_abs(self, a):
+        """Largest absolute entry of a reduced vector over all ranks (0 for an empty vector)."""
+        a = np.abs(np.asarray(a, dtype=float))
+        if not self.is_distributed:
+            return float(a.max()) if a.size else 0.0
+        dist = self._distributed_z
+        local = float(a[dist].max()) if np.any(dist) else 0.0
+        replicated = float(a[~dist].max()) if np.any(~dist) else 0.0
+        return max(replicated, max(self.comm.allgather(local)))
+
+    def segment_norms(self, a):
+        """Return {segment name: global 2-norm of the segment's part of the reduced vector a}.
+
+        Collective when the problem is distributed: one reduction for all distributed segments.
+        Segments without free entries get 0.
+        """
+        a = np.asarray(a, dtype=float)
+        squares = np.array([float(np.dot(a[sl], a[sl])) for sl in self._reduced_slices.values()])
+        if self.is_distributed:
+            dist = np.array([seg.distributed for seg in self.segments])
+            if np.any(dist):
+                # gather each rank's list of squared norms and add them entry by entry (an
+                # allreduce of a Python list would concatenate the lists instead of summing)
+                gathered = np.array(self.comm.allgather(squares[dist].tolist()), dtype=float)
+                squares[dist] = gathered.sum(axis=0)
+        return {seg.name: math.sqrt(value) for seg, value in zip(self.segments, squares)}
+
+    def check_replicated(self, a):
+        """Return the largest difference between ranks in the replicated entries of a (collective).
+
+        Replicated entries must agree on every rank; a difference means a missed reduction (for
+        example a weight gradient that is not summed over the ranks). Returns 0.0 in serial.
+        """
+        if not self.is_parallel:
+            return 0.0
+        a = np.asarray(a, dtype=float)
+        replicated = a[~self._distributed_z]
+        reference = self.comm.bcast(replicated if self.rank == 0 else None, root=0)
+        local = float(np.max(np.abs(replicated - reference))) if replicated.size else 0.0
+        return max(self.comm.allgather(local))
+
+    def _assert_replicated(self, a, what):
+        """Raise RuntimeError if check_replicated_values is on and a's replicated entries differ."""
+        if self.check_replicated_values and self.is_parallel:
+            difference = self.check_replicated(a)
+            if difference > 0.0:
+                raise RuntimeError('replicated entries of the ' + what + ' differ between ranks by up to '
+                                   + str(difference) + ' (DIMSWE_CHECK_REPLICATED)')
+
+    def _same_point(self, cache, z):
+        """True if cache holds the point z; reduced over the ranks when the problem is distributed.
+
+        The collective form makes every rank agree on a cache hit, so no rank skips a collective
+        model evaluation that another rank enters (TODO-optimization-backends.md section 3.3).
+        """
+        local = cache is not None and np.array_equal(cache[0], z)
+        if self.is_distributed:
+            return all(self.comm.allgather(bool(local)))
+        return local
+
+    # --- maps between full and reduced variables -----------------------------------------------
 
     def to_full(self, z):
         """Map reduced, scaled variables back to the full parameter vector."""
@@ -301,10 +486,24 @@ class ReducedProblem():
         """Map a full parameter vector to reduced, scaled variables."""
         return np.asarray(x)[self.free_mask] / self.scale[self.free_mask]
 
+    def restart(self, z):
+        """Make the reduced point z the start of the next optimization (multi-stage runs, section 8.1).
+
+        Every backend starts from z0, so this is all a new stage needs. The memo is kept: when z is
+        the point the previous stage evaluated last, the next stage's first evaluation is free.
+        """
+        z = np.array(z, dtype=float)
+        if z.shape != self.z0.shape:
+            raise ValueError('restart point has ' + str(z.size) + ' entries, the problem has ' + str(self.z0.size))
+        self.z0 = z
+
+    # --- objective, gradient and Hessian-vector products ---------------------------------------
+
     def fun(self, z):
         """Objective in reduced variables (memoized on the last point)."""
-        if self._fun_cache is not None and np.array_equal(self._fun_cache[0], z):
+        if self._same_point(self._fun_cache, z):
             return self._fun_cache[1]
+        self._assert_replicated(z, 'point')
         value = float(self.full_fun(self.to_full(z)))
         self.nfev += 1
         self._fun_cache = (np.array(z, copy=True), value)
@@ -312,11 +511,12 @@ class ReducedProblem():
 
     def jac(self, z):
         """Gradient in reduced variables: chain rule through the scaling (memoized)."""
-        if self._jac_cache is not None and np.array_equal(self._jac_cache[0], z):
+        if self._same_point(self._jac_cache, z):
             return self._jac_cache[1]
         g_full = np.asarray(self.full_jac(self.to_full(z)))
         g = g_full[self.free_mask] * self.scale[self.free_mask]
         self.njev += 1
+        self._assert_replicated(g, 'gradient')
         self._jac_cache = (np.array(z, copy=True), g.copy())
         return g
 
@@ -349,25 +549,36 @@ class ReducedProblem():
         return hv_full[self.free_mask] * self.scale[self.free_mask]
 
     def cached_fun(self, z):
-        """Return the cached objective at z, or None if z was not the last evaluated point."""
-        if self._fun_cache is not None and np.array_equal(self._fun_cache[0], z):
+        """Return the cached objective at z, or None if z was not the last evaluated point.
+
+        Collective when the problem is distributed (see _same_point).
+        """
+        if self._same_point(self._fun_cache, z):
             return self._fun_cache[1]
         return None
 
     def cached_jac(self, z):
-        """Return the cached gradient at z, or None if z was not the last evaluated point."""
-        if self._jac_cache is not None and np.array_equal(self._jac_cache[0], z):
+        """Return the cached gradient at z, or None if z was not the last evaluated point.
+
+        Collective when the problem is distributed (see _same_point).
+        """
+        if self._same_point(self._jac_cache, z):
             return self._jac_cache[1]
         return None
 
-    def scipy_bounds(self):
-        """Return scipy Bounds in reduced variables, or None if unbounded."""
+    def reduced_bounds(self):
+        """Return the bounds (lb, ub) in reduced variables, or None if the problem is unbounded.
+
+        Only free entries are kept, and each bound is divided by its scaling factor, so the arrays
+        match the optimizer vector z. Infinite bounds stay infinite. Each optimizer backend turns
+        them into its own bounds object (for SciPy, dimswe.optimize_scipy.scipy_bounds).
+        """
         if self.bounds is None:
             return None
         lb, ub = self.bounds
         lb = np.array(lb, dtype=float)[self.free_mask] / self.scale[self.free_mask]
         ub = np.array(ub, dtype=float)[self.free_mask] / self.scale[self.free_mask]
-        return sp.optimize.Bounds(lb=lb, ub=ub, keep_feasible=True)
+        return lb, ub
 
 
 class ParametricInitialCondition():
@@ -690,107 +901,184 @@ class ParametricInitialCondition():
         return self.comm.allreduce(local)
 
 
-# scipy.optimize.minimize methods that consume Hessian-vector products (hessp)
-HESSP_METHODS = ('NEWTON-CG', 'TRUST-NCG', 'TRUST-KRYLOV', 'TRUST-CONSTR')
-# hessp methods that cannot run without second-order information (scipy raises otherwise);
-# Newton-CG falls back to finite differences of jac, trust-constr to a quasi-Newton update
-HESSP_REQUIRED_METHODS = ('TRUST-NCG', 'TRUST-KRYLOV')
-# methods that honour bounds; scipy only warns for the others and then ignores the bounds
-BOUNDED_METHODS = ('L-BFGS-B', 'TNC', 'SLSQP', 'TRUST-CONSTR', 'NELDER-MEAD', 'POWELL', 'COBYLA', 'COBYQA')
-# methods for which scipy requires an explicit gradient (CG, BFGS, ... fall back to finite differences)
-GRADIENT_METHODS = ('NEWTON-CG', 'TRUST-NCG', 'TRUST-KRYLOV', 'DOGLEG', 'TRUST-EXACT')
+def ic_component_slices(model):
+    """Return {state variable: slice} of the rank-local flattened initial state (section 8.2).
 
-
-def method_uses_hessp(method):
-    """Return True if a scipy.optimize.minimize method consumes Hessian-vector products."""
-    return method.upper() in HESSP_METHODS
-
-
-def method_supports_bounds(method):
-    """Return True if a scipy.optimize.minimize method honours bounds."""
-    return method.upper() in BOUNDED_METHODS
-
-
-def resolve_hessp_use(method, use_hessp, use_jacobian, has_hessp, has_bounds):
-    """Validate a method choice and decide whether Hessian-vector products are passed to scipy.
-
-    use_hessp is True (require HVPs), False (never pass them) or None (pass them whenever the
-    method consumes them and the problem provides them). has_hessp says whether the problem can
-    compute HVPs, and has_bounds whether bounds would be passed to scipy. Raises ValueError for
-    combinations scipy would reject or silently mishandle:
-
-    - HVPs requested for a method that does not use them, or for a problem without them,
-    - HVPs (or a gradient-based method) without a gradient,
-    - trust-ncg / trust-krylov without HVPs,
-    - bounds with an HVP-enabled method that ignores them (Newton-CG, trust-ncg, trust-krylov).
-
-    First-order methods keep their previous behaviour: scipy warns about, and ignores, bounds it
-    cannot handle (for example CG or BFGS), so existing configurations keep running unchanged.
-    Returns True if hessp should be passed to scipy.
+    The slices index the array of create_flattened_numpy_arr_from_mixed_function for a state
+    (x) Function of the model, whose components are in the model's get_x_var_list() order (the
+    mixed space's subfunctions). Each slice covers this rank's dofs of one variable, all its
+    vector components included. The data blocks of the ic-field target repeat this layout.
     """
-    name = method.upper()
-    if use_hessp and not method_uses_hessp(method):
-        raise ValueError('method ' + method + ' does not use Hessian-vector products; HVP-enabled methods are ' + ', '.join(HESSP_METHODS))
-    if use_hessp and not has_hessp:
-        raise ValueError('Hessian-vector products were requested, but this problem does not provide them')
-    if not use_jacobian and (use_hessp or name in GRADIENT_METHODS):
-        raise ValueError('method ' + method + ' needs the gradient; do not set use_jacobian=False')
-    hessp = method_uses_hessp(method) and has_hessp and use_hessp is not False
-    if name in HESSP_REQUIRED_METHODS and not hessp:
-        raise ValueError('method ' + method + ' requires Hessian-vector products')
-    if has_bounds and method_uses_hessp(method) and not method_supports_bounds(method):
-        raise ValueError('method ' + method + ' cannot handle bounds (scipy would ignore them); use a bounded method such as '
-            'L-BFGS-B or, for Hessian-vector products, trust-constr, or optimize without bounds (use_bounds=False)')
-    return hessp
+    from .numpy_helpers import component_layouts
+
+    x, _, _ = model.get_x_var('ic_component_layout')
+    names = list(model.get_x_var_list())
+    layouts = component_layouts(x)
+    if len(layouts) != len(names):
+        raise ValueError('the state has ' + str(len(layouts)) + ' components, but the model lists ' + str(names))
+    slices, start = {}, 0
+    for name, (size, _) in zip(names, layouts):
+        slices[name] = slice(start, start + size)
+        start += size
+    return slices
 
 
-def _lbfgsb_accepts_disp():
-    """True if scipy's L-BFGS-B still has the 'disp' option.
+# optimizer inner products (section 3.7 of TODO-optimization-backends.md): 'l2' is the Euclidean
+# one of the scaled variables, 'auto' the L2 one with the lumped mass (row sums, lumped_l2_scaling)
+# and 'diagonal' the L2 one with the diagonal of the consistent mass (diagonal_l2_scaling)
+INNER_PRODUCTS = ('l2', 'auto', 'diagonal')
 
-    scipy deprecated L-BFGS-B's disp (and iprint) options and later removed them; passing disp to
-    a version without it makes minimize emit "OptimizeWarning: Unknown solver options: disp". The
-    option list is read from the minimizer's signature, so no version number has to be guessed;
-    if that private function cannot be inspected, disp is assumed to be accepted (old behaviour).
+
+def _l2_scaling_factors(function, measure, masses_of):
+    """Per-dof factors ``sqrt(|Omega| / w_i)`` of a (mixed) Function, with w_i = masses_of(space, measure).
+
+    Shared by lumped_l2_scaling and diagonal_l2_scaling: masses_of returns the rank-local
+    weights of one (collapsed) component space as a flat array in dof order. Raises ValueError
+    if a weight is not positive. Collective (assembly).
     """
-    import inspect
-    try:
-        from scipy.optimize._lbfgsb_py import _minimize_lbfgsb
-    except ImportError:
-        return True
-    return 'disp' in inspect.signature(_minimize_lbfgsb).parameters
+    from firedrake import Constant, dx
+
+    mesh = function.function_space().mesh()
+    unique = getattr(mesh, 'unique', None)
+    mesh = unique() if callable(unique) else mesh
+    measure = dx(mesh) if measure is None else measure
+    # a constant integrates exactly with any quadrature, so plain dx gives the domain's measure
+    # (a model's dx may carry no domain: its integrands supply it)
+    area = float(assemble(Constant(1.0) * dx(mesh)))
+    factors = []
+    for component in function.subfunctions:
+        space = component.function_space()
+        space = space.collapse() if getattr(space, 'index', None) is not None else space
+        masses = masses_of(space, measure)
+        if np.any(masses <= 0.0):
+            raise ValueError('the lumped L2 inner product needs positive row sums of the mass matrix, but '
+                             + str(space.ufl_element()) + ' has ' + str(int(np.count_nonzero(masses <= 0.0)))
+                             + ' nonpositive ones on this rank; use inner_product diagonal (or l2)')
+        factors.append(np.sqrt(area / masses))
+    return np.concatenate(factors) if factors else np.zeros(0)
 
 
-def scipy_options(method, maxiter, gtol, ftol, disp, xtol=None):
-    """Return the scipy.optimize.minimize options understood by a method.
+def _flat_dats(func):
+    """The rank-local values of a (mixed) Function or Cofunction as one flat array, in dof order."""
+    from .numpy_helpers import component_dats
 
-    Passing options a method does not understand makes scipy warn, so only the relevant tolerances
-    and iteration limits are included (disp for L-BFGS-B only where scipy still has it, see
-    _lbfgsb_accepts_disp). xtol is only used by Newton-CG (its only convergence
-    tolerance; scipy's default applies if None) and trust-constr.
+    return np.ravel(np.concatenate([np.ravel(dat.data_ro) for dat in component_dats(func)]))
+
+
+def _piola_mapped(element):
+    """Whether a UFL element is mapped with a (co/contravariant, double) Piola transform: H(div), H(curl)."""
+    pullback = getattr(element, 'pullback', None)
+    name = type(pullback).__name__ if pullback is not None else str(element.mapping())
+    return any(kind in name.lower() for kind in ('covariant', 'contravariant'))
+
+
+def _lumped_masses(space, measure):
+    """Row sums of the mass matrix of space, assemble(<test, (1, ..., 1)> measure).
+
+    Raises ValueError for a Piola-mapped space (H(div), H(curl)): <phi_i, (1, ..., 1)> is the
+    integral of a vector basis function along a fixed direction, not a mass, and its sign
+    depends on the facet and cell orientations of the mesh (on the reference quadrilateral
+    half of the RTCF basis functions give negative values), so it is rejected whatever the
+    signs on a given mesh turn out to be.
     """
-    method = method.upper()
-    if method == 'L-BFGS-B':
-        options = {'maxiter': maxiter, 'maxfun': maxiter, 'gtol': gtol, 'ftol': ftol}
-        if _lbfgsb_accepts_disp():
-            options['disp'] = disp
-        return options
-    if method == 'TNC':
-        return {'disp': disp, 'maxfun': maxiter, 'gtol': gtol, 'ftol': ftol}
-    if method in ('CG', 'BFGS', 'TRUST-NCG', 'TRUST-KRYLOV'):
-        return {'disp': disp, 'maxiter': maxiter, 'gtol': gtol}
-    if method == 'NEWTON-CG':
-        options = {'disp': disp, 'maxiter': maxiter}
-        if xtol is not None:
-            options['xtol'] = xtol
-        return options
-    if method == 'TRUST-CONSTR':
-        options = {'disp': disp, 'maxiter': maxiter, 'gtol': gtol}
-        if xtol is not None:
-            options['xtol'] = xtol
-        return options
-    if method == 'SLSQP':
-        return {'disp': disp, 'maxiter': maxiter, 'ftol': ftol}
-    return {'disp': disp, 'maxiter': maxiter}
+    from firedrake import TestFunction, as_tensor, as_vector, inner
+
+    if _piola_mapped(space.ufl_element()):
+        raise ValueError('the lumped L2 inner product (inner_product auto) has no lumped mass for the '
+                         'Piola-mapped space ' + str(space.ufl_element()) + ' (H(div)/H(curl)); '
+                         'use inner_product diagonal (or l2)')
+    test = TestFunction(space)
+    shape = test.ufl_shape
+    if not shape:
+        return _flat_dats(assemble(test * measure))
+    ones = as_vector([1.0] * shape[0]) if len(shape) == 1 else as_tensor(np.ones(shape).tolist())
+    return _flat_dats(assemble(inner(test, ones) * measure))
+
+
+def _diagonal_masses(space, measure):
+    """Diagonal of the consistent mass matrix of space, assemble(<trial, test> measure, diagonal=True).
+
+    A Real (R) space has the single entry ``|Omega|`` (its mass is the constant's), computed
+    directly, which gives a constant parameter the factor 1.
+    """
+    from firedrake import Constant, Function, TestFunction, TrialFunction, dx, inner
+
+    if space.ufl_element().family() == 'Real':
+        mesh = space.mesh()
+        unique = getattr(mesh, 'unique', None)
+        mesh = unique() if callable(unique) else mesh
+        size = int(np.asarray(Function(space).dat.data_ro).size)
+        return np.full(size, float(assemble(Constant(1.0) * dx(mesh))))
+    return _flat_dats(assemble(inner(TrialFunction(space), TestFunction(space)) * measure, diagonal=True))
+
+
+def lumped_l2_scaling(function, measure=None):
+    """Return per-dof factors that turn the Euclidean inner product into a lumped L2 one (section 3.7).
+
+    function is a (mixed) Function whose flattened rank-local dofs
+    (create_flattened_numpy_arr_from_mixed_function) are optimization variables. With m_i the
+    lumped mass of dof i (the row sum of its component's mass matrix, ``assemble(<test, 1> dx)``)
+    and ``|Omega|`` the domain's measure, the factor is ``sqrt(|Omega| / m_i)``. Used as a scaling factor
+    (z = x / scale), it gives ``sum_i z_i^2 = (1/|Omega|) sum_i m_i x_i^2``: the mean square of the
+    field under the lumped mass, which does not depend on the mesh. Every backend then works in
+    the L2 geometry, its gradient is the L2 Riesz representative (with the lumped mass), and its
+    gtol tests the L2 dual norm. This is optimizer.inner_product: auto.
+
+    The lumped mass is exact for DG0 and for DG on Gauss-Legendre points (the spectral variant)
+    on affine cells, whose mass matrix is diagonal, and spectrally equivalent to the consistent
+    mass for P1/Q1 and for Gauss-Lobatto-Legendre (spectral) elements, the bases whose row sums
+    are positive. A space with a nonpositive row sum (higher-order Lagrange on simplices,
+    H(div)/H(curl) bases, whose row sums <phi_i, (1, ..., 1)> have no fixed sign) has no such
+    lumped mass, so it raises ValueError; diagonal_l2_scaling covers those spaces.
+
+    Args:
+        function: the Function giving the layout (its values are not used).
+        measure: the integration measure, with its domain (default: dx on the function's mesh;
+            a model's own dx gives the same lumped mass as the model's quadrature).
+
+    Collective (assembly).
+    """
+    return _l2_scaling_factors(function, measure, _lumped_masses)
+
+
+def diagonal_l2_scaling(function, measure=None):
+    """Return per-dof factors ``sqrt(|Omega| / M_ii)``, with M_ii the diagonal of the consistent mass matrix.
+
+    The scaling of optimizer.inner_product: diagonal (section 3.7), for every space, including
+    those lumped_l2_scaling rejects: H(div) (the CF velocity: RTCF/NCF, RT, BDM, BDMCF), H(curl)
+    and higher-order Lagrange on simplices. M_ii = int phi_i . phi_i is positive for any basis
+    (with or without sign flips from the mesh's facet orientations), and on shape-regular meshes
+    the diagonal is spectrally equivalent to the mass matrix with constants that depend on the
+    element and its degree but not on the mesh, so the optimizer's geometry is again mesh
+    independent. Unlike the lumped mass it is not exact for constants, so sum_i z_i^2 is the
+    field's mean square only up to such a constant.
+
+    Where the mass matrix is diagonal (DG0, DG on Gauss-Legendre points on affine cells, GLL
+    elements with a model's lump_mass GLL measure) M_ii is the row sum and the factors equal
+    lumped_l2_scaling's. A Real (R) component gets the factor 1.
+
+    Args:
+        function: the Function giving the layout (its values are not used).
+        measure: the integration measure, as for lumped_l2_scaling.
+
+    Collective (assembly).
+    """
+    return _l2_scaling_factors(function, measure, _diagonal_masses)
+
+
+def l2_scaling(function, inner_product, measure=None):
+    """Return the scaling factors of an optimizer.inner_product for a (mixed) Function, or None for 'l2'.
+
+    'auto' gives lumped_l2_scaling, 'diagonal' diagonal_l2_scaling; any other value raises
+    ValueError. Collective (assembly) unless inner_product is 'l2'.
+    """
+    if inner_product == 'l2':
+        return None
+    if inner_product == 'auto':
+        return lumped_l2_scaling(function, measure)
+    if inner_product == 'diagonal':
+        return diagonal_l2_scaling(function, measure)
+    raise ValueError('inner_product must be one of ' + ', '.join(INNER_PRODUCTS) + ', not ' + repr(inner_product))
 
 
 def taylor_test(problem, direction, eps_list=None):
@@ -805,7 +1093,9 @@ def taylor_test(problem, direction, eps_list=None):
     z0 = problem.z0.copy()
     f0 = problem.fun(z0)
     g0 = problem.jac(z0)
-    dg = float(np.dot(g0, direction))
+    # g.d over all ranks; for replicated-only problems this is the plain local dot product
+    dot = getattr(problem, 'global_dot', np.dot)
+    dg = float(dot(g0, direction))
     remainders = []
     for eps in eps_list:
         fp = problem.fun(z0 + eps*np.asarray(direction))
@@ -847,75 +1137,475 @@ def resolve_checkpoint(checkpoint, timestepper):
     return checkpoint
 
 
-def run_scipy_minimize(problem, method='L-BFGS-B', use_jacobian=True, gtol=1e-5, ftol=1e-5, maxiter=200000,
-                       callback=None, return_result=False, verbose=True, use_hessp=None, use_bounds=True,
-                       xtol=None):
-    """Minimize a ReducedProblem with scipy.optimize.minimize; return the optimal full parameter vector.
+def root_print(comm, *args):
+    """Call ``print(*args)`` on rank 0 of comm only (comm None means serial, so always print)."""
+    if comm is None or comm.rank == 0:
+        print(*args)
 
-    Shared by the time-dependent (_ODEConstrainedOptimization.optimize) and steady-state
-    (SteadyStateConstrainedOptimization) drivers.
 
-    callback, if given, is called as callback(iteration, x_full, fun_value, grad_norm) for the
-    initial point (iteration 0) and after every optimizer iteration; fun_value/grad_norm are None
-    when not available without extra model evaluations, and grad_norm is the 2-norm of the gradient
-    in the reduced, scaled optimizer variables. If return_result is True, returns
-    (x_full, scipy OptimizeResult). use_hessp/use_bounds/xtol: see _ODEConstrainedOptimization.optimize
-    (Hessian-vector products are passed only if the problem provides them, see resolve_hessp_use).
-    The OptimizeResult additionally carries problem_nfev, problem_njev, problem_nhvp and hessp_used.
+# --- optimizer backends: method tables, registry and dispatch ---------------------------------
+# (TODO-optimization-backends.md sections 3.1, 3.4, 3.5)
+
+@dataclasses.dataclass(frozen=True)
+class MethodTable:
+    """What one optimizer backend's methods can do (TODO-optimization-backends.md section 3.1).
+
+    Method names are stored normalized (upper or lower case, see case); normalize() maps a
+    user-given name to that form.
+
+    Attributes:
+        backend: backend name, as used by run_minimize ('scipy', 'tao', ...).
+        known: every method the backend offers.
+        hessp: methods that consume Hessian-vector products.
+        hessp_required: HVP methods that cannot run without them.
+        bounded: methods that honour bounds.
+        gradient_required: methods that cannot run without the gradient.
+        strict_bounds: if True, a bounded problem with a method outside bounded raises; if False
+            (SciPy's legacy behaviour), only HVP methods raise, and first-order methods get the
+            backend's own warning and ignore the bounds.
+        distributed: True if the backend works on vectors distributed over MPI ranks.
+        gtol_norm: the norm of the backend's gradient test, 'max' or 'l2'.
+        default_unbounded: default method for an unbounded problem.
+        default_bounded: default method for a bounded problem.
+        case: 'upper' or 'lower', the case of the stored names.
+        bounds_hint: end of the error message for a bounded problem with an unbounded method.
     """
-    scipy_bounds = problem.scipy_bounds() if use_bounds else None
-    pass_hessp = resolve_hessp_use(method, use_hessp, use_jacobian, problem.has_hessp(), scipy_bounds is not None)
+    backend: str
+    known: tuple
+    hessp: tuple
+    hessp_required: tuple
+    bounded: tuple
+    gradient_required: tuple
+    strict_bounds: bool
+    distributed: bool
+    gtol_norm: str
+    default_unbounded: str
+    default_bounded: str
+    case: str = 'lower'
+    bounds_hint: str = 'use a bounded method, or optimize without bounds (use_bounds=False)'
 
-    iteration = [0]
-    def report(zk):
-        if callback is None:
+    def normalize(self, method):
+        """Return method in the table's case."""
+        return method.upper() if self.case == 'upper' else method.lower()
+
+    def default_method(self, bounded):
+        """Return the default method for a bounded (True) or unbounded (False) problem."""
+        return self.default_bounded if bounded else self.default_unbounded
+
+
+# backend name -> (module relative to this package, minimize function, MethodTable attribute).
+# Modules are imported only when a backend is used, so optional dependencies stay optional.
+BACKENDS = {
+    'scipy': ('.optimize_scipy', 'run_scipy_minimize', 'SCIPY_METHODS'),
+    'tao': ('.optimize_tao', 'run_tao_minimize', 'TAO_METHODS'),
+    'optax': ('.optimize_optax', 'run_optax_minimize', 'OPTAX_METHODS'),
+    'pyrol': ('.optimize_pyrol', 'run_pyrol_minimize', 'PYROL_METHODS'),
+}
+
+
+def get_backend(backend, require_dependencies=True):
+    """Return (minimize function, MethodTable) of a backend, importing its module on first use.
+
+    A backend module with optional dependencies (optax, PyROL) imports without them and provides
+    require_dependencies(), which raises ImportError naming the extra to install. It is called
+    here unless require_dependencies is False (enough to read the method table).
+
+    Raises:
+        ValueError: unknown backend name.
+        ImportError: the backend's module, or an optional dependency of it, cannot be imported.
+    """
+    if backend not in BACKENDS:
+        raise ValueError('unknown optimizer backend ' + repr(backend) + '; choose one of ' + ', '.join(BACKENDS))
+    module_name, function_name, table_name = BACKENDS[backend]
+    module = importlib.import_module(module_name, __package__)
+    check = getattr(module, 'require_dependencies', None)
+    if require_dependencies and check is not None:
+        check()
+    return getattr(module, function_name), getattr(module, table_name)
+
+
+def get_method_table(backend='scipy'):
+    """Return the MethodTable of a backend, without requiring its optional dependencies."""
+    return get_backend(backend, require_dependencies=False)[1]
+
+
+def available_backends():
+    """Return the names of the backends whose modules (and dependencies) import here."""
+    names = []
+    for name in BACKENDS:
+        try:
+            get_backend(name)
+        except ImportError:
+            continue
+        names.append(name)
+    return names
+
+
+def method_uses_hessp(method, table=None):
+    """Return True if a method consumes Hessian-vector products (default table: SciPy's)."""
+    table = get_method_table('scipy') if table is None else table
+    return table.normalize(method) in table.hessp
+
+
+def method_supports_bounds(method, table=None):
+    """Return True if a method honours bounds (default table: SciPy's)."""
+    table = get_method_table('scipy') if table is None else table
+    return table.normalize(method) in table.bounded
+
+
+def resolve_hessp_use(method, use_hessp, use_jacobian, has_hessp, has_bounds, table=None):
+    """Validate a method choice and decide whether Hessian-vector products are passed to the backend.
+
+    use_hessp is True (require HVPs), False (never pass them) or None (pass them whenever the
+    method consumes them and the problem provides them). has_hessp says whether the problem can
+    compute HVPs, and has_bounds whether bounds would be passed to the backend. table is the
+    backend's MethodTable (default: SciPy's). Raises ValueError for combinations the backend would
+    reject or silently mishandle:
+
+    - HVPs requested for a method that does not use them, or for a problem without them,
+    - HVPs (or a gradient-based method) without a gradient,
+    - a method that requires HVPs (trust-ncg / trust-krylov in SciPy) without them,
+    - bounds with a method that ignores them: for HVP methods always; for every other method too
+      when table.strict_bounds is set.
+
+    With SciPy (strict_bounds False) first-order methods keep their previous behaviour: scipy
+    warns about, and ignores, bounds it cannot handle (for example CG or BFGS), so existing
+    configurations keep running unchanged. Returns True if hessp should be passed on.
+    """
+    table = get_method_table('scipy') if table is None else table
+    name = table.normalize(method)
+    uses_hessp = name in table.hessp
+    if use_hessp and not uses_hessp:
+        raise ValueError('method ' + method + ' does not use Hessian-vector products; HVP-enabled methods are '
+                         + ', '.join(table.hessp))
+    if use_hessp and not has_hessp:
+        raise ValueError('Hessian-vector products were requested, but this problem does not provide them')
+    if not use_jacobian and (use_hessp or name in table.gradient_required):
+        raise ValueError('method ' + method + ' needs the gradient; do not set use_jacobian=False')
+    hessp = uses_hessp and has_hessp and use_hessp is not False
+    if name in table.hessp_required and not hessp:
+        raise ValueError('method ' + method + ' requires Hessian-vector products')
+    if has_bounds and name not in table.bounded and (uses_hessp or table.strict_bounds):
+        raise ValueError('method ' + method + ' cannot handle bounds (' + table.backend + ' would ignore them); '
+                         + table.bounds_hint)
+    return hessp
+
+
+def require_layout_supported(problem, table):
+    """Raise ValueError if the problem is distributed over ranks and the backend is not parallel.
+
+    A serial backend (SciPy, optax) keeps the whole optimization vector on every rank. A problem
+    with distributed segments (initial-state fields, steady DG0 fields) on several ranks only has
+    this rank's share of the vector, so such a backend would optimize the wrong vector
+    (TODO-optimization-backends.md section 3.2).
+    """
+    if table.distributed or not getattr(problem, 'is_distributed', False):
+        return
+    names = [seg.name for seg in problem.segments if seg.distributed]
+    raise ValueError('the ' + table.backend + ' optimizer backend keeps the whole optimization vector on every rank, '
+                     'but this problem has parts distributed over ' + str(problem.comm.size) + ' MPI ranks ('
+                     + ', '.join(names) + '); run on one rank, or use a backend that supports distributed vectors')
+
+
+class IterationReporter:
+    """Report optimizer iterations to a callback(iteration, x_full, f, gnorm) (section 3.4).
+
+    Shared by every backend. Values come from the problem's memo when it holds the reported
+    point, so reporting costs no model evaluation; otherwise the backend's own f and gnorm are
+    used (None if it has none). gnorm is the global 2-norm of the reduced gradient. A repeated
+    iteration number is dropped, so a backend that reports iteration 0 itself after the
+    reporter did produces no duplicate row.
+
+    Every rank must call report together when the problem is distributed (the memo test is
+    collective).
+    """
+
+    def __init__(self, problem, callback):
+        """Store the problem and callback (None disables reporting)."""
+        self.problem = problem
+        self.callback = callback
+        self.last_iteration = None
+
+    def report(self, iteration, z, f=None, gnorm=None):
+        """Call the callback for iteration at the reduced point z (no-op without a callback)."""
+        if self.callback is None or iteration == self.last_iteration:
             return
-        f = problem.cached_fun(zk)
-        g = problem.cached_jac(zk)
-        gnorm = None if g is None else float(np.linalg.norm(g))
-        callback(iteration[0], problem.to_full(zk), f, gnorm)
+        cached_f = self.problem.cached_fun(z)
+        cached_g = self.problem.cached_jac(z)
+        if cached_f is not None:
+            f = cached_f
+        if cached_g is not None:
+            gnorm = float(self.problem.global_norm(cached_g))
+        self.last_iteration = iteration
+        self.callback(iteration, self.problem.to_full(z), f, gnorm)
 
-    # trust-constr calls legacy callbacks as callback(xk, state), the other methods as callback(xk)
-    def scipy_callback(zk, *args):
-        iteration[0] += 1
-        report(zk)
 
-    # evaluate the starting point up front (memoized, so this costs nothing extra)
-    if callback is not None:
-        problem.fun(problem.z0)
-        if use_jacobian:
-            problem.jac(problem.z0)
-        report(problem.z0)
+def finish_result(res, problem, backend, hessp_used, verbose, use_jacobian=True):
+    """Attach DIMSWE's counters to an OptimizeResult and print the summary on rank 0 (section 3.4).
 
-    options = scipy_options(method, maxiter, gtol, ftol, verbose, xtol=xtol)
-    kwargs = {}
-    if use_jacobian:
-        kwargs['jac'] = problem.jac
-    if pass_hessp:
-        kwargs['hessp'] = problem.hessp
-    res = sp.optimize.minimize(problem.fun, problem.z0,
-        method=method, bounds=scipy_bounds,
-        options=options, callback=scipy_callback, **kwargs)
-
-    # scipy's counters differ between methods (and some lack njev/nhev), so also record the
-    # problem's counts of actual model evaluations
+    Adds problem_nfev, problem_njev and problem_nhvp (actual model evaluations, after
+    memoization), hessp_used (whether Hessian-vector products were passed to the backend) and
+    backend (the backend's name; status codes are backend-specific). Returns res.
+    """
     res.problem_nfev = problem.nfev
     res.problem_njev = problem.njev
     res.problem_nhvp = problem.nhvp
-    # whether hessp was actually passed to scipy (use_hessp=None resolves per method)
-    res.hessp_used = bool(pass_hessp)
+    res.hessp_used = bool(hessp_used)
+    res.backend = backend
     if verbose:
-        print('optimizer success', res.success, res.status, res.message)
-        print('optimizer nits', getattr(res, 'nit', None))
-        print('optimizer num func evals', problem.nfev)
+        comm = getattr(problem, 'comm', None)
+        root_print(comm, 'optimizer success', res.success, res.status, res.message)
+        root_print(comm, 'optimizer nits', getattr(res, 'nit', None))
+        root_print(comm, 'optimizer num func evals', problem.nfev)
         if use_jacobian:
-            print('optimizer num jac evals', problem.njev)
-        if pass_hessp:
-            print('optimizer num hessp evals', problem.nhvp)
-    x_opt = problem.to_full(res.x)
-    if return_result:
-        return x_opt, res
-    return x_opt
+            root_print(comm, 'optimizer num jac evals', problem.njev)
+        if hessp_used:
+            root_print(comm, 'optimizer num hessp evals', problem.nhvp)
+    return res
+
+
+def run_minimize(problem, backend='scipy', **kwargs):
+    """Minimize a ReducedProblem with an optimizer backend; return what the backend returns.
+
+    Every backend's minimize function has the signature (problem, method, use_jacobian, gtol,
+    ftol, maxiter, callback, return_result, verbose, use_hessp, use_bounds, xtol,
+    backend_options) and returns x_full, or (x_full, OptimizeResult) if return_result is True
+    (TODO-optimization-backends.md section 3.5). method=None picks the backend's default for
+    the problem (bounded or not). The problem's layout is checked against the backend first
+    (require_layout_supported).
+    """
+    minimize, table = get_backend(backend)
+    require_layout_supported(problem, table)
+    if kwargs.get('method') is None:
+        bounded = kwargs.get('use_bounds', True) and problem.reduced_bounds() is not None
+        kwargs['method'] = table.default_method(bounded)
+    return minimize(problem, **kwargs)
+
+
+class _StageCallback:
+    """A callback(iteration, x_full, f, gnorm) that continues iteration numbers across stages.
+
+    Each stage's backend counts from 0, and its iteration 0 is the previous stage's last point,
+    so that row is dropped and the stage's iterations continue after the last reported number.
+    If the wrapped callback has set_stage(k), it is told the stage index before each stage (the
+    workflow's History uses it for its stage column).
+    """
+
+    def __init__(self, callback):
+        """Wrap callback (None: nothing is reported)."""
+        self.callback = callback
+        self.stage = 0
+        self.offset = 0
+        self.last = None
+
+    def start(self, stage):
+        """Begin stage number stage (0-based)."""
+        self.stage = stage
+        self.offset = 0 if self.last is None else self.last
+        set_stage = getattr(self.callback, 'set_stage', None)
+        if callable(set_stage):
+            set_stage(stage)
+
+    def __call__(self, iteration, x_full, f, gnorm):
+        """Report a stage's iteration under its continued number."""
+        if self.callback is None or (self.stage > 0 and iteration == 0):
+            return
+        number = self.offset + iteration
+        self.last = number
+        self.callback(number, x_full, f, gnorm)
+
+
+# run_minimize keyword arguments a stage may set
+STAGE_KEYS = ('backend', 'method', 'use_jacobian', 'gtol', 'ftol', 'maxiter', 'use_hessp', 'use_bounds', 'xtol',
+              'backend_options')
+
+
+def run_minimize_stages(problem, stages, callback=None, verbose=False):
+    """Run optimizers one after another on one ReducedProblem (multi-stage runs, section 8.1).
+
+    stages is a list of dicts of run_minimize keyword arguments (STAGE_KEYS; 'backend' defaults
+    to scipy, 'method' to the backend's default). Each stage starts where the previous one
+    stopped (its result's x, through problem.restart), and every stage runs, even after an
+    earlier one converged: a converged start stops at once, after one memoized evaluation.
+
+    Before anything runs, every stage's backend is imported (with its optional dependencies) and
+    checked against the problem's layout, so a run never fails halfway for a reason known at the
+    start. callback(iteration, x_full, f, gnorm) sees one sequence of iterations (_StageCallback).
+
+    Returns (x_full, OptimizeResult): the last stage's result, with stages added, one entry per
+    stage: backend, method, nit, success, status, message, fun, hessp_used, seconds (wall time),
+    the stage's own nfev, njev and nhvp, and x_full (the stage's result as a full parameter
+    vector, for example to save network weights after each stage). problem_nfev/njev/nhvp are
+    the totals.
+    """
+    if not stages:
+        raise ValueError('run_minimize_stages needs at least one stage')
+    for k, stage in enumerate(stages):
+        unknown = sorted(set(stage) - set(STAGE_KEYS))
+        if unknown:
+            raise ValueError('stage ' + str(k) + ' has unknown keys ' + str(unknown) + '; allowed: '
+                             + ', '.join(STAGE_KEYS))
+        _, table = get_backend(stage.get('backend', 'scipy'))
+        require_layout_supported(problem, table)
+    reporter = _StageCallback(callback)
+    entries = []
+    x_full, res = None, None
+    for k, stage in enumerate(stages):
+        reporter.start(k)
+        before = (problem.nfev, problem.njev, problem.nhvp)
+        start = time.perf_counter()
+        x_full, res = run_minimize(problem, callback=reporter, return_result=True, verbose=verbose,
+                                   **{'backend': 'scipy', **stage})
+        seconds = time.perf_counter() - start
+        _, table = get_backend(stage.get('backend', 'scipy'), require_dependencies=False)
+        method = stage.get('method')
+        if method is None:
+            bounded = stage.get('use_bounds', True) and problem.reduced_bounds() is not None
+            method = table.default_method(bounded)
+        entries.append({
+            'backend': stage.get('backend', 'scipy'), 'method': method, 'nit': int(getattr(res, 'nit', -1)),
+            'success': bool(res.success), 'status': int(res.status), 'message': str(res.message),
+            'fun': float(res.fun), 'hessp_used': bool(getattr(res, 'hessp_used', False)), 'seconds': seconds,
+            'nfev': problem.nfev - before[0], 'njev': problem.njev - before[1], 'nhvp': problem.nhvp - before[2],
+            'x_full': np.array(x_full, dtype=float),
+        })
+        problem.restart(res.x)
+    res.stages = entries
+    return x_full, res
+
+
+# --- the reduced vector as a PETSc Vec (TAO and PyROL; section 3.6) ----------------------------
+
+class _SerialComm:
+    """The few communicator operations ReducedVecMap needs, for one rank without mpi4py."""
+    rank = 0
+    size = 1
+
+    def allreduce(self, value):
+        """Sum over one rank: value itself."""
+        return value
+
+    def Bcast(self, buffer, root=0):
+        """Broadcast from one rank: nothing to do."""
+
+
+class ReducedVecMap:
+    """Lay out a ReducedProblem's vector z as a PETSc Vec on the problem's communicator.
+
+    The Vec's local part on each rank holds the free entries of the distributed segments and,
+    on rank 0 only, those of the replicated segments, in segment order. A replicated entry
+    therefore appears once in every global dot product and norm (TODO-optimization-backends.md
+    section 3.6). Serial runs and replicated-only problems use the same code: rank 0 holds the
+    whole Vec.
+
+    Every method that touches a Vec is collective when the problem is parallel.
+    """
+
+    def __init__(self, problem):
+        """Precompute the index arrays between z and the local part of the Vec.
+
+        comm is the problem's communicator (used for the Python-side reductions) and
+        petsc_comm the one PETSc objects are created on. A serial problem (comm None) uses
+        PETSc.COMM_SELF and needs no mpi4py.
+        """
+        from petsc4py import PETSc
+        self.PETSc = PETSc
+        self.problem = problem
+        if problem.comm is None:
+            self.comm = _SerialComm()
+            self.petsc_comm = PETSc.COMM_SELF
+        else:
+            self.comm = problem.comm
+            self.petsc_comm = problem.comm
+        nz = problem.z0.size
+        distributed = problem._distributed_z
+        positions = np.arange(nz)
+        self.replicated_index = positions[~distributed]
+        self.distributed_index = positions[distributed]
+        # z entries held in the Vec on this rank, in Vec order (segment order is z order)
+        on_rank = distributed | (self.comm.rank == 0)
+        self.local_index = positions[on_rank]
+        self.local_size = int(self.local_index.size)
+        self.global_size = int(self.comm.allreduce(self.local_size))
+        # where the replicated and distributed z entries sit in this rank's local Vec array
+        location = np.full(nz, -1, dtype=int)
+        location[self.local_index] = np.arange(self.local_size)
+        self.replicated_location = location[self.replicated_index]   # -1 off rank 0
+        self.distributed_location = location[self.distributed_index]
+
+    def create_vec(self):
+        """Return a new zero Vec with this layout."""
+        vec = self.PETSc.Vec().createMPI((self.local_size, self.global_size), comm=self.petsc_comm)
+        vec.set(0.0)
+        return vec
+
+    def to_vec(self, z, vec=None):
+        """Copy the reduced vector z into vec (a new Vec if None) and return it."""
+        vec = self.create_vec() if vec is None else vec
+        # setArray copies this rank's entries into the Vec's local part
+        vec.setArray(np.ascontiguousarray(np.asarray(z, dtype=float)[self.local_index]))
+        return vec
+
+    def from_vec(self, vec):
+        """Return the reduced vector z held by vec (collective).
+
+        Distributed entries are copied from the local part. Replicated entries live on rank 0
+        and are broadcast to the other ranks.
+        """
+        z = np.empty(self.problem.z0.size)
+        array = vec.getArray(readonly=True)
+        z[self.distributed_index] = array[self.distributed_location]
+        replicated = np.empty(self.replicated_index.size)
+        if self.comm.rank == 0:
+            replicated[:] = array[self.replicated_location]
+        if self.comm.size > 1 and replicated.size:
+            self.comm.Bcast(replicated, root=0)
+        z[self.replicated_index] = replicated
+        return z
+
+    def bounds_vecs(self, lb, ub):
+        """Return (lower, upper) Vecs from reduced bound arrays; +-inf become +-PETSc.INFINITY."""
+        lower = np.where(np.isneginf(lb), -self.PETSc.INFINITY, np.asarray(lb, dtype=float))
+        upper = np.where(np.isposinf(ub), self.PETSc.INFINITY, np.asarray(ub, dtype=float))
+        return self.to_vec(lower), self.to_vec(upper)
+
+
+# --- stopping helpers (section 3.8) -------------------------------------------------------------
+
+def ftol_reached(f_prev, f, ftol):
+    """L-BFGS-B's relative-reduction test: ``(f_prev - f) / max(|f_prev|, |f|, 1) <= ftol``."""
+    return (f_prev - f) / max(abs(f_prev), abs(f), 1.0) <= ftol
+
+
+def stalled(history, ftol, patience):
+    """True if the best objective has not improved by relative ftol over the last patience values.
+
+    For non-monotone methods (optax's first-order methods): history is the sequence of objective
+    values so far. The best value before the window is compared with the best value inside it;
+    the run has stalled when the window's best is not better by more than ftol (relative, as in
+    ftol_reached). Fewer than patience + 1 values never count as stalled.
+    """
+    if patience < 1 or len(history) < patience + 1:
+        return False
+    best_before = min(history[:-patience])
+    best_window = min(history[-patience:])
+    return ftol_reached(best_before, best_window, ftol)
+
+
+def projected_gradient_norm(z, g, lb=None, ub=None, vector_norm=None):
+    """Return ``||z - P(z - g)||``, the gradient norm of a bounded problem (the plain norm without bounds).
+
+    P projects onto the box [lb, ub] (either may be None for no bound). vector_norm computes the
+    norm of a reduced vector, for example problem.global_norm in parallel (default: numpy's 2-norm).
+    """
+    z = np.asarray(z, dtype=float)
+    step = z - np.asarray(g, dtype=float)
+    if lb is not None:
+        step = np.maximum(step, lb)
+    if ub is not None:
+        step = np.minimum(step, ub)
+    vector_norm = np.linalg.norm if vector_norm is None else vector_norm
+    return float(vector_norm(z - step))
 
 
 class _ODEConstrainedOptimization():
@@ -962,7 +1652,8 @@ class _ODEConstrainedOptimization():
 
         # flattened arrays only hold rank-local dofs, so size them locally rather than globally
         self.local_x_size = create_flattened_numpy_arr_from_mixed_function(self.ic).size
-        self.grad_coeffs = np.zeros(self.model.get_coeff_size())
+        # gradient in the parameter vector [scalar coefficients, network weights]
+        self.grad_coeffs = np.zeros(self.model.get_parameter_size())
         self.grad_ics = np.zeros((self.objective.num_data_blocks, self.local_x_size))
 
         self.mismatch, _, self.mismatch_split = self.model.get_x_var('mismatch')
@@ -989,7 +1680,8 @@ class _ODEConstrainedOptimization():
         """Build the ReducedProblem for an optimization type.
 
         opt_type is one of
-        - 'coeffs': optimize model coefficients (default bounds from the model)
+        - 'coeffs': optimize the model parameters, the scalar coefficients followed by any network
+          weights (default bounds from the model; weights are unbounded)
         - 'ics': optimize the full discrete initial state of every block
         - 'coeffs+ics': both of the above
         - 'ic-params': optimize parameters of the analytic initial condition through ic_map
@@ -1001,15 +1693,15 @@ class _ODEConstrainedOptimization():
             full_fun = lambda coeffs: self.obj(coeffs, None)
             full_jac = lambda coeffs: self.jac(coeffs, None)
             if bounds is None:
-                bounds = self.model.get_coeff_bounds()
+                bounds = self.model.get_parameter_bounds()
             #scaling_factors = self.coeff_scaling_factors
         elif opt_type == 'ics':
             full_fun = lambda ics: self.obj(None, np.reshape(ics, (nblocks, self.local_x_size)), coeffs0=coeffs0)
             full_jac = lambda ics: self.jac(None, np.reshape(ics, (nblocks, self.local_x_size)), coeffs0=coeffs0)
-#FIX THESE PROBABLY...
-            #bounds = self.model.get_ic_bounds() * self.objective.num_data_blocks
+            # unbounded unless the caller passes bounds per dof (the workflow's ic_bounds, built
+            # with ic_component_slices and repeated for every block)
         elif opt_type == 'coeffs+ics':
-            ncoeff = self.model.get_coeff_size()
+            ncoeff = self.model.get_parameter_size()
             full_fun = lambda coeffs_plus_ic: self.obj(coeffs_plus_ic[:ncoeff], np.reshape(coeffs_plus_ic[ncoeff:], (nblocks, self.local_x_size)))
             full_jac = lambda coeffs_plus_ic: self.jac(coeffs_plus_ic[:ncoeff], np.reshape(coeffs_plus_ic[ncoeff:], (nblocks, self.local_x_size)))
             #bounds = self.model.get_coeff_bounds() + self.model.get_ic_bounds() * self.objective.num_data_blocks
@@ -1023,14 +1715,64 @@ class _ODEConstrainedOptimization():
             full_jac = lambda params: ic_map.backward(self.jac(None, ic_map.forward(params)[None, :], coeffs0=coeffs0))
         else:
             raise ValueError('unknown opt_type ' + str(opt_type))
-        # Hessian-vector products are always available; they cost nothing until scipy calls hessp
-        full_hessp = self.full_hessp(opt_type, coeffs0=coeffs0, ic_map=ic_map) if hasattr(self, 'full_hessp') else None
-        return ReducedProblem(full_fun, full_jac, initial_guess, free_mask=free_mask, scaling_factors=scaling_factors, bounds=bounds, full_hessp=full_hessp)
+        # Hessian-vector products are always available (network weights included, by JAX
+        # vector-Jacobian products of their directional derivatives); they cost nothing until
+        # scipy calls hessp
+        full_hessp = self.full_hessp(opt_type, coeffs0=coeffs0, ic_map=ic_map) \
+            if hasattr(self, 'full_hessp') else None
+        segments = self._segments(opt_type, np.size(initial_guess))
+        return ReducedProblem(full_fun, full_jac, initial_guess, free_mask=free_mask, scaling_factors=scaling_factors,
+                              bounds=bounds, full_hessp=full_hessp, comm=self.model.mesh.comm, segments=segments)
+
+    def _parameter_segments(self, size):
+        """Segments of the parameter vector [scalar coefficients, network weights], all replicated.
+
+        One 'coeffs' segment (omitted without coefficients), then one 'weights:<owner>.<name>'
+        segment per network (TODO-optimization-backends.md section 3.2). If the model does not
+        describe its parameters this way, or the sizes do not add up to size, the whole vector is
+        one replicated 'coeffs' segment: every part is replicated, so only the labels are lost.
+        """
+        model = self.model
+        try:
+            ncoeff = int(model.get_coeff_size())
+            names = list(model.get_network_weight_names())
+            sizes = [int(np.prod(weights.ufl_shape, dtype=int)) for weights in model.get_network_weights()]
+        except AttributeError:
+            return [Segment('coeffs', 'coeffs', size, False)]
+        # each network's unravel (flat weights -> layer arrays), where the model knows the network
+        get_networks = getattr(model, 'get_networks', None)
+        networks = list(get_networks()) if callable(get_networks) else []
+        unravels = [getattr(network, 'unravel', None) for network in networks]
+        unravels = unravels if len(unravels) == len(names) else [None] * len(names)
+        segments = [Segment('coeffs', 'coeffs', ncoeff, False)] if ncoeff > 0 else []
+        segments += [Segment('weights:' + name, 'weights', n, False, unravel)
+                     for name, n, unravel in zip(names, sizes, unravels)]
+        if len(names) != len(sizes) or sum(seg.size for seg in segments) != size:
+            return [Segment('coeffs', 'coeffs', size, False)]
+        return segments
+
+    def _segments(self, opt_type, size):
+        """Segments of the full vector of an opt_type (see reduced_problem), size entries in all.
+
+        - 'coeffs': the parameter segments (replicated, _parameter_segments);
+        - 'ics': one distributed 'ic:<b>' segment per data block (this rank's dofs);
+        - 'coeffs+ics': both, in that order;
+        - 'ic-params': one replicated 'ic-params' segment.
+        """
+        nblocks = self.objective.num_data_blocks
+        ic_segments = [Segment('ic:' + str(b), 'ic', self.local_x_size, True) for b in range(nblocks)]
+        if opt_type == 'coeffs':
+            return self._parameter_segments(size)
+        if opt_type == 'ics':
+            return ic_segments
+        if opt_type == 'coeffs+ics':
+            return self._parameter_segments(size - nblocks * self.local_x_size) + ic_segments
+        return [Segment('ic-params', 'ic-params', size, False)]
 
     def optimize(self, initial_guess, method='L-BFGS-B', opt_type='coeffs', use_jacobian=True, coeffs0=None, gtol=1e-5, ftol=1e-5, #cg, bfgs
             maxiter=200000, bounds=None, scaling_factors=None, free_mask=None, ic_map=None, callback=None, return_result=False, problem=None,
-            use_hessp=None, use_bounds=True, xtol=None):
-        """Run scipy.optimize.minimize and return the optimal full parameter vector.
+            use_hessp=None, use_bounds=True, xtol=None, backend='scipy', backend_options=None):
+        """Minimize with an optimizer backend (default scipy.optimize.minimize); return the optimal full parameter vector.
 
         callback, if given, is called as callback(iteration, x_full, fun_value, grad_norm) for the
         initial point (iteration 0) and after every optimizer iteration. fun_value/grad_norm are
@@ -1049,23 +1791,31 @@ class _ODEConstrainedOptimization():
 
         The returned OptimizeResult additionally carries the problem's own evaluation counters
         problem_nfev, problem_njev and problem_nhvp (actual model evaluations, after memoization),
-        and hessp_used, whether Hessian-vector products were passed to scipy.
+        hessp_used, whether Hessian-vector products were passed to the backend, and backend.
+
+        backend names the optimizer backend (see BACKENDS; the method names and capabilities are
+        the backend's, see its MethodTable), and backend_options are passed to it unchanged.
+        method=None picks the backend's default method.
         """
         if problem is None:
             problem = self.reduced_problem(initial_guess, opt_type=opt_type, coeffs0=coeffs0, bounds=bounds,
                 scaling_factors=scaling_factors, free_mask=free_mask, ic_map=ic_map)
-
-        return run_scipy_minimize(problem, method=method, use_jacobian=use_jacobian, gtol=gtol, ftol=ftol,
-                                  maxiter=maxiter, callback=callback, return_result=return_result,
-                                  verbose=self.verbose, use_hessp=use_hessp, use_bounds=use_bounds, xtol=xtol)
+        return run_minimize(problem, backend=backend, method=method, use_jacobian=use_jacobian, gtol=gtol, ftol=ftol,
+                            maxiter=maxiter, callback=callback, return_result=return_result,
+                            verbose=self.verbose, use_hessp=use_hessp, use_bounds=use_bounds, xtol=xtol,
+                            backend_options=backend_options)
 
     def _set_coeffs(self, coeffs_arr, coeffs0):
-        """Set the timestepper coefficients from a numpy array, or from coeffs0 if it is None."""
+        """Set the model parameters from a parameter-vector array, or from coeffs0 if it is None.
+
+        coeffs_arr is [scalar coefficients, network weights]. With coeffs0 (a coefficient
+        Function), the network weights keep their current values.
+        """
         if coeffs_arr is None:
             self.timestepper.set_coeff(coeffs0)
         else:
             #self.timestepper.set_numpy_coeff(coeffs_arr * self.coeff_scaling_factors)
-            self.timestepper.set_numpy_coeff(coeffs_arr)
+            self.timestepper.set_numpy_parameters(coeffs_arr)
 
     @timed("forward pass")
     def _compute_block_states(self, block_id, ics_arr, store_prefix=None):
@@ -1089,12 +1839,17 @@ class _ODEConstrainedOptimization():
         start states). None is returned if coeffs0 cannot be flattened, so nothing is cached.
         """
         coeffs = None
-        if self.model.has_coeff():
+        if self.model.has_parameters():
             if coeffs_arr is not None:
                 coeffs = np.array(coeffs_arr, dtype=float, copy=True)
             else:
+                # coeffs0 for the scalar coefficients, the current values for the network weights
                 try:
-                    coeffs = np.array(create_flattened_numpy_arr_from_mixed_function(coeffs0), dtype=float, copy=True)
+                    parts = []
+                    if self.model.has_coeff():
+                        parts.append(create_global_numpy_arr_from_mixed_function(coeffs0))
+                    parts.append(self.model.get_numpy_weights())
+                    coeffs = np.array(np.concatenate(parts), dtype=float, copy=True)
                 except (AttributeError, TypeError):
                     return None
         ics = None if ics_arr is None else np.array(ics_arr, dtype=float, copy=True)
@@ -1116,6 +1871,24 @@ class _ODEConstrainedOptimization():
         stored = self._checkpoint_key
         local = stored is not None and key is not None and all(same(a, b) for a, b in zip(stored, key))
         return bool(self.model.mesh.comm.allreduce(local, op=MPI.LAND))
+
+    def _print_norm(self, label, replicated=None, distributed=None, extra=()):
+        """Print label and the global 2-norm of a gradient or HVP on rank 0 (collective).
+
+        replicated holds entries that are the same on every rank (coefficients, network weights,
+        IC parameters) and are counted once; distributed holds this rank's share of the initial
+        states, whose squares are summed over the ranks. extra values are printed after the norm.
+        """
+        comm = self.model.mesh.comm
+        square = 0.0
+        if replicated is not None:
+            replicated = np.ravel(replicated)
+            square += float(np.dot(replicated, replicated))
+        if distributed is not None:
+            distributed = np.ravel(distributed)
+            local = float(np.dot(distributed, distributed))
+            square += comm.allreduce(local) if comm.size > 1 else local
+        root_print(comm, label, math.sqrt(square), *extra)
 
     def clear_checkpoint(self):
         """Forget the stored stage checkpoint; the next HVP recomputes from the states."""
@@ -1174,8 +1947,9 @@ class Lagrangian_ODEConstrainedOptimization(_ODEConstrainedOptimization):
             # a failed or partial sweep must not leave a valid-looking checkpoint behind
             self.clear_checkpoint()
             key = self._point_key(coeffs_arr, ics_arr, coeffs0)
-        if self.model.has_coeff():
+        if self.model.has_parameters():
             self.grad_coeffs[:] = 0.0
+        if self.model.has_coeff():
             self.delta_grad_coeff.assign(0)
         self.grad_ics[:] = 0.0
         self.grad_ic.assign(0)
@@ -1225,7 +1999,7 @@ class Lagrangian_ODEConstrainedOptimization(_ODEConstrainedOptimization):
                     delta_lambda_rhs, delta_grad_rhs = self.timestepper.take_adjoint_step(self.delta_grad_coeff, self.delta_lambda, self.lambda_np1, self.states[n-1], self.tns[n], self.dt, **slots)
                     self.lambda_np1.assign(self.lambda_np1 + self.delta_lambda)
 
-                    if self.model.has_coeff():
+                    if self.model.has_parameters():
                         #self.grad_coeffs[:] = self.grad_coeffs[:] + delta_grad_rhs * self.coeff_scaling_factors
                         self.grad_coeffs[:] = self.grad_coeffs[:] + delta_grad_rhs
 
@@ -1239,16 +2013,15 @@ class Lagrangian_ODEConstrainedOptimization(_ODEConstrainedOptimization):
 
         if ics_arr is None:
             if self.verbose:
-                print('jac norm', np.linalg.norm(self.grad_coeffs), coeffs_arr)
-            #print('jac norm', np.linalg.norm(self.grad_coeffs), coeffs_arr * self.coeff_scaling_factors)
+                self._print_norm('jac norm', replicated=self.grad_coeffs, extra=(coeffs_arr,))
             return self.grad_coeffs.copy()
         elif coeffs_arr is None:
             if self.verbose:
-                print('jac norm', np.linalg.norm(self.grad_ics))
+                self._print_norm('jac norm', distributed=self.grad_ics)
             return np.ravel(self.grad_ics).copy()
         else:
             if self.verbose:
-                print('jac norm', np.linalg.norm(np.hstack([self.grad_coeffs, np.ravel(self.grad_ics)])))
+                self._print_norm('jac norm', replicated=self.grad_coeffs, distributed=self.grad_ics)
             return np.hstack([self.grad_coeffs, np.ravel(self.grad_ics)])
 
     def _setup_hvp(self):
@@ -1279,7 +2052,7 @@ class Lagrangian_ODEConstrainedOptimization(_ODEConstrainedOptimization):
         self.delta_lambda_dot, _, _ = self.model.get_x_var('delta_lambda_dot')
         self.lambda_dot_source, _, _ = self.model.get_x_var('lambda_dot_source')
         self.obs_tangent_sources = [self.model.get_x_var('obs_tangent_source_' + str(step))[0] for step in self.obs_steps]
-        self.hess_coeffs = np.zeros(self.model.get_coeff_size())
+        self.hess_coeffs = np.zeros(self.model.get_parameter_size())
         self.hess_ics = np.zeros((self.objective.num_data_blocks, self.local_x_size))
 
         # second variation of the observation loss: sdot_n = d(source_form)/d(mismatch)[w_n]. For
@@ -1294,9 +2067,13 @@ class Lagrangian_ODEConstrainedOptimization(_ODEConstrainedOptimization):
             solver_parameters={'ksp_type': 'preonly', 'pc_type': 'lu'}, options_prefix='opt-proj-tangent')
 
     def _set_coeff_direction(self, coeffs_dir_arr):
-        """Set the timestepper coefficient direction theta_dot (None means zero)."""
-        if self.model.has_coeff():
-            self.timestepper.set_numpy_coeff_direction(coeffs_dir_arr)
+        """Set the timestepper parameter direction (None means zero).
+
+        coeffs_dir_arr is in parameter-vector order, [coefficients, network weights]; the weight
+        part becomes the model's weight directions.
+        """
+        if self.model.has_parameters():
+            self.timestepper.set_numpy_parameters_direction(coeffs_dir_arr)
 
     @timed("forward+tangent pass")
     def _compute_block_states_and_tangents(self, block_id, ics_arr, ics_dir_arr, checkpoint_prefix=None):
@@ -1368,9 +2145,10 @@ class Lagrangian_ODEConstrainedOptimization(_ODEConstrainedOptimization):
         # collective: every rank must call _checkpoint_matches
         reuse = self.checkpoint == 'stages' and self._checkpoint_matches(key)
         nblocks = self.objective.num_data_blocks
-        has_coeff = self.model.has_coeff()
-        grad_coeffs = np.zeros(self.model.get_coeff_size())
-        hess_coeffs = np.zeros(self.model.get_coeff_size())
+        # the coefficient blocks are in parameter-vector order, [coefficients, network weights]
+        has_coeff = self.model.has_parameters()
+        grad_coeffs = np.zeros(self.model.get_parameter_size())
+        hess_coeffs = np.zeros(self.model.get_parameter_size())
         grad_ics = np.zeros((nblocks, self.local_x_size))
         hess_ics = np.zeros((nblocks, self.local_x_size))
         self.delta_lambda.assign(0)
@@ -1455,7 +2233,10 @@ class Lagrangian_ODEConstrainedOptimization(_ODEConstrainedOptimization):
         else:
             result = np.hstack([hess_coeffs, np.ravel(hess_ics)])
         if self.verbose:
-            print('hessp norm', np.linalg.norm(result))
+            # the coefficient part is in the result unless only initial states are optimized,
+            # and the initial-state part unless only coefficients are
+            self._print_norm('hessp norm', replicated=hess_coeffs if coeffs_arr is not None else None,
+                             distributed=hess_ics if ics_arr is not None else None)
         return result.copy()
 
     @timed("hessp")
@@ -1476,7 +2257,7 @@ class Lagrangian_ODEConstrainedOptimization(_ODEConstrainedOptimization):
         # second_order_backward() are still evaluated at params
         result = ic_map.backward(hess_ics[0]) + ic_map.second_order_backward(grad_ics[0], direction)
         if self.verbose:
-            print('hessp norm', np.linalg.norm(result))
+            self._print_norm('hessp norm', replicated=result)
         return np.asarray(result, dtype=float)
 
     def full_hessp(self, opt_type='coeffs', coeffs0=None, ic_map=None):
@@ -1492,7 +2273,8 @@ class Lagrangian_ODEConstrainedOptimization(_ODEConstrainedOptimization):
         elif opt_type == 'ics':
             return lambda ics, v: self.hessp(None, reshape(ics), ics_dir_arr=reshape(v), coeffs0=coeffs0)
         elif opt_type == 'coeffs+ics':
-            ncoeff = self.model.get_coeff_size()
+            # [coefficients, network weights] first, as in reduced_problem
+            ncoeff = self.model.get_parameter_size()
             return lambda x, v: self.hessp(x[:ncoeff], reshape(x[ncoeff:]), coeffs_dir_arr=v[:ncoeff], ics_dir_arr=reshape(v[ncoeff:]))
         elif opt_type == 'ic-params':
             if ic_map is None:
@@ -1514,8 +2296,16 @@ class SteadyStateConstrainedOptimization():
 
     Objective: J = sum_{v in fields} w_v * loss_scale * 0.5 * ||x_v - data_v||^2_{L2}, with x_v
     the solution fields ('sigma', 'u'; p is a derived quantity and not supported here) and data a
-    dict of Functions in the matching spaces, plus an optional Tikhonov term
-    0.5 * regularization * ||m - m_ref||^2 in the flattened (theta) parameters.
+    dict of Functions in the matching spaces, plus an optional Tikhonov term on the (theta)
+    parameters m against the reference m_ref (TODO-optimization-backends.md section 8.4):
+
+    - a field parameter (a DG0 field) contributes 0.5 * regularization * int (m - m_ref)^2 dx, so
+      the term does not depend on the mesh. The DG0 mass is diagonal (the cell volumes), so the
+      value is a weighted sum, the gradient regularization * M (m - m_ref) and the HVP
+      regularization * M v. For another scalar field space the same weights are the lumped mass
+      (assemble(TestFunction(V) * dx)), an approximation of the L2 term;
+    - a constant (R) parameter keeps the plain 0.5 * regularization * (m - m_ref)^2, so
+      scalar-coefficient jobs are unchanged.
     """
 
     def __init__(self, model, data, fields=('u',), var_weights=None, loss_scale=1.0, regularization=0.0,
@@ -1549,6 +2339,7 @@ class SteadyStateConstrainedOptimization():
         self.index = {'sigma': model.sigma_index, 'u': model.u_index}
         self.x0 = model.get_numpy_coeff().copy()
         self.reference = self.x0.copy() if reference is None else np.asarray(reference, dtype=float)
+        self._regularization_weights = None
 
         # J(w) as a UFL form in the model solution, and its derivative with respect to w.
         pieces = split(model.solution) if model.num_blocks > 1 else (model.solution,)
@@ -1569,11 +2360,50 @@ class SteadyStateConstrainedOptimization():
         self.model.solve()
         self.nsolves += 1
 
+    def regularization_weights(self):
+        """Return (value weights, gradient weights) of the Tikhonov term per rank-local parameter dof.
+
+        The term is 0.5 * regularization * sum over all ranks of value_w * (m - m_ref)^2, and its
+        gradient (and HVP) on this rank's entries is regularization * grad_w * (m - m_ref) (and
+        * v), in coefficients.flatten order (section 8.4):
+
+        - field blocks: both weights are the lumped mass assemble(TestFunction(V) * dx), the cell
+          volumes for DG0, so the term is the L2 norm of m - m_ref;
+        - constant (R) blocks: the gradient weight is 1. A value held by one rank (Real spaces on
+          Firedrake main) counts once; a replicated one (Real spaces on Firedrake releases, on
+          several ranks) is on every rank, so its value weight is 1 / ranks.
+
+        Computed once (collective: the masses are assembled and the layout is checked).
+        """
+        if self._regularization_weights is None:
+            from firedrake import TestFunction
+            from .numpy_helpers import component_layouts
+
+            coefficients = self.model.coefficients
+            comm = self.model.mesh.comm
+            layouts = component_layouts(coefficients.coeff)
+            value_w, grad_w = [], []
+            for coef, space, (n, replicated) in zip(coefficients.parameters, coefficients.coeffspacelist, layouts):
+                if coef.kind == 'field':
+                    mass = np.asarray(assemble(TestFunction(space) * self.model.dx).dat.data_ro, dtype=float).ravel()
+                    if mass.size != n:
+                        raise ValueError('the mass of field parameter ' + coef.name + ' has ' + str(mass.size)
+                                         + ' local entries, the parameter ' + str(n))
+                    value_w.append(mass)
+                    grad_w.append(mass)
+                else:
+                    value_w.append(np.full(n, 1.0 / comm.size if replicated and comm.size > 1 else 1.0))
+                    grad_w.append(np.ones(n))
+            self._regularization_weights = (np.concatenate(value_w) if value_w else np.zeros(0),
+                                            np.concatenate(grad_w) if grad_w else np.zeros(0))
+        return self._regularization_weights
+
     def _regularization_value(self, coeffs_arr):
-        """0.5 * regularization * ||m - m_ref||^2 (parallel-safe sum over rank-local dofs)."""
+        """The Tikhonov term (see regularization_weights): one weighted sum over all ranks."""
         if self.regularization == 0.0:
             return 0.0
-        local = float(np.sum((np.asarray(coeffs_arr) - self.reference) ** 2))
+        value_w, _ = self.regularization_weights()
+        local = float(np.sum(value_w * (np.asarray(coeffs_arr) - self.reference) ** 2))
         return 0.5 * self.regularization * self.model.mesh.comm.allreduce(local)
 
     def obj(self, coeffs_arr):
@@ -1590,14 +2420,21 @@ class SteadyStateConstrainedOptimization():
         self._forward_and_adjoint(coeffs_arr)
         gradient = self.model.coefficients.flatten(self.model.coefficient_gradient(self._adjoint))
         if self.regularization != 0.0:
-            gradient = gradient + self.regularization * (np.asarray(coeffs_arr) - self.reference)
+            _, grad_w = self.regularization_weights()
+            gradient = gradient + self.regularization * grad_w * (np.asarray(coeffs_arr) - self.reference)
         return gradient
 
     def _forward_and_adjoint(self, coeffs_arr):
         """Forward and adjoint solves at coeffs_arr, reused if the last call was at the same point."""
         coeffs_arr = np.asarray(coeffs_arr, dtype=float)
-        if self._adjoint_point is not None and np.array_equal(self._adjoint_point, coeffs_arr) \
-                and np.array_equal(self.model.get_numpy_coeff(), coeffs_arr):
+        same = self._adjoint_point is not None and np.array_equal(self._adjoint_point, coeffs_arr) \
+            and np.array_equal(self.model.get_numpy_coeff(), coeffs_arr)
+        # the arrays are rank-local (DG0 fields), so decide on every rank together: a rank that
+        # skipped the (collective) solves while another entered them would deadlock
+        comm = self.model.mesh.comm
+        if comm.size > 1:
+            same = all(comm.allgather(bool(same)))
+        if same:
             return
         self._solve(coeffs_arr)
         self._adjoint = self.model.solve_adjoint(assemble(self.dloss_form))
@@ -1613,7 +2450,7 @@ class SteadyStateConstrainedOptimization():
         1. tangent:               A dw      = -(dR/dm)[dm]
         2. second-order adjoint:  A dlambda = J_ww dw - (dA/dm)[dm] lambda
         3. HVP = directional derivative of the gradient form -(dR/dm)^T lambda along
-           (dlambda, dw, dm), plus regularization * dm.
+           (dlambda, dw, dm), plus the Tikhonov term's regularization * grad_w * dm.
 
         The forward solution and the adjoint are reused from jac at the same point.
         """
@@ -1627,7 +2464,8 @@ class SteadyStateConstrainedOptimization():
         result = model.coefficients.flatten(model.coefficient_hessian_action(self._adjoint, tangent, second, dm))
         self.nhvp_solves += 2
         if self.regularization != 0.0:
-            result = result + self.regularization * np.asarray(direction, dtype=float)
+            _, grad_w = self.regularization_weights()
+            result = result + self.regularization * grad_w * np.asarray(direction, dtype=float)
         return result
 
     def reduced_problem(self, initial_guess=None, bounds=None, scaling_factors=None, free_mask=None,
@@ -1640,20 +2478,46 @@ class SteadyStateConstrainedOptimization():
         if scaling_factors is None:
             scaling_factors = self.model.get_coeff_scaling_factors()
         return ReducedProblem(self.obj, self.jac, x0, free_mask=free_mask, scaling_factors=scaling_factors,
-                              bounds=bounds, full_hessp=self.hessp)
+                              bounds=bounds, full_hessp=self.hessp, comm=self.model.mesh.comm,
+                              segments=self._segments(np.size(x0)))
+
+    def _segments(self, size):
+        """One segment per coefficient block, in coefficients.flatten order (collective).
+
+        Named after the coefficient; kind 'steady-field' for field coefficients and 'steady-R'
+        otherwise. A block is distributed when its values are split over the ranks (DG0 fields,
+        and Real spaces on Firedrake main, where one rank owns the value), and replicated when
+        every rank holds all of them (Real spaces on Firedrake releases). If the blocks do not
+        add up to size, the whole vector is one segment, distributed if any rank's size differs.
+        """
+        from .numpy_helpers import component_layouts
+        coefficients = getattr(self.model, 'coefficients', None)
+        coeff = getattr(coefficients, 'coeff', None)
+        comm = self.model.mesh.comm
+        if coeff is not None:
+            layouts = component_layouts(coeff)
+            parameters = list(coefficients.parameters)
+            if len(layouts) == len(parameters) and sum(n for n, _ in layouts) == size:
+                return [Segment(coef.name, 'steady-field' if coef.kind == 'field' else 'steady-R', n, not replicated)
+                        for coef, (n, replicated) in zip(parameters, layouts)]
+        sizes = comm.allgather(int(size)) if comm.size > 1 else [int(size)]
+        return [Segment('coeffs', 'parameters', size, len(set(sizes)) > 1)]
 
     def optimize(self, initial_guess=None, method='L-BFGS-B', use_jacobian=True, gtol=1e-5, ftol=1e-5,
                  maxiter=200, bounds=None, scaling_factors=None, free_mask=None, callback=None,
-                 return_result=False, problem=None, use_hessp=None, use_bounds=True, xtol=None):
-        """Run scipy.optimize.minimize (see run_scipy_minimize); returns the optimal parameters.
+                 return_result=False, problem=None, use_hessp=None, use_bounds=True, xtol=None,
+                 backend='scipy', backend_options=None):
+        """Minimize with an optimizer backend (see run_minimize); returns the optimal parameters.
 
-        Second-order methods (Newton-CG, trust-ncg, trust-krylov, trust-constr) get the
-        second-order-adjoint Hessian-vector products (hessp) by default; use_hessp follows
-        _ODEConstrainedOptimization.optimize (None: whenever the method uses them).
+        Second-order methods (Newton-CG, trust-ncg, trust-krylov, trust-constr with SciPy) get the
+        second-order-adjoint Hessian-vector products (hessp) by default; use_hessp, backend and
+        backend_options follow _ODEConstrainedOptimization.optimize (use_hessp None: whenever the
+        method uses them).
         """
         if problem is None:
             problem = self.reduced_problem(initial_guess, bounds=bounds, scaling_factors=scaling_factors,
                                            free_mask=free_mask)
-        return run_scipy_minimize(problem, method=method, use_jacobian=use_jacobian, gtol=gtol, ftol=ftol,
-                                  maxiter=maxiter, callback=callback, return_result=return_result,
-                                  verbose=self.verbose, use_hessp=use_hessp, use_bounds=use_bounds, xtol=xtol)
+        return run_minimize(problem, backend=backend, method=method, use_jacobian=use_jacobian, gtol=gtol, ftol=ftol,
+                            maxiter=maxiter, callback=callback, return_result=return_result,
+                            verbose=self.verbose, use_hessp=use_hessp, use_bounds=use_bounds, xtol=xtol,
+                            backend_options=backend_options)

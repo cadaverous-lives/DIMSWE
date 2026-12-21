@@ -26,7 +26,7 @@ import pytest
 from firedrake import Constant, Function, assemble, dx, inner
 
 from dimswe.models import get_model
-from dimswe.optimize import ParametricInitialCondition
+from dimswe.optimize_common import ParametricInitialCondition
 from dimswe.parameters import get_parameters
 from dimswe.logger import EmptyLogger
 from dimswe.variables import WELL_BALANCED_PROJECTION, well_balanced_expressions

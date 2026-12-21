@@ -3,6 +3,8 @@ import os
 
 import pytest
 
+from tests import file_groups
+
 # A PETSc object on COMM_WORLD, held on every rank of an MPI run for the whole session (see
 # pytest_configure). Never destroyed: it must outlive the interpreter's atexit handlers.
 _PETSC_COMM_WORLD_HOLDER = None
@@ -50,6 +52,102 @@ def pytest_configure(config):
         return
     # Created collectively on all ranks, before any PETSc object on COMM_WORLD can be destroyed.
     _PETSC_COMM_WORLD_HOLDER = PETSc.Random().create(comm=PETSc.COMM_WORLD)
+
+
+def pytest_addoption(parser):
+    """Options for splitting a run across CI runners and recording per-file test times.
+
+    See tests/file_groups.py for how files are assigned to groups.
+    """
+    group = parser.getgroup('file groups', 'split a run into duration-balanced groups of test files')
+    group.addoption('--file-group', metavar='I/N', default=None,
+                    help="run only the test files assigned to group I of N (1-based), balanced by the "
+                         "recorded times in tests/test_durations.json")
+    group.addoption('--file-durations', metavar='PATH', default=None,
+                    help="write the time spent in each test file (seconds, JSON) to PATH and list the "
+                         "times at the end of the run")
+    group.addoption('--spread-files-over', metavar='SECONDS', type=float, default=None,
+                    help="with pytest-xdist --dist loadgroup: keep each file's tests on one worker, "
+                         "except files recorded as longer than SECONDS, whose test functions are "
+                         "spread over the workers")
+
+
+def pytest_itemcollected(item):
+    """With ``--spread-files-over``, mark each test with its pytest-xdist group as it is collected.
+
+    Marking at collection puts the marks in place before any pytest_collection_modifyitems hook,
+    including the one older pytest-xdist versions read them in. Tests that already have an
+    explicit xdist_group mark keep it.
+    """
+    spread_over = item.config.getoption('spread_files_over')
+    if spread_over is None or item.get_closest_marker('xdist_group') is not None:
+        return
+    name = file_groups.xdist_group_name(item.nodeid, file_groups.load_durations_cached(), spread_over)
+    item.add_marker(pytest.mark.xdist_group(name=name))
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """With ``--file-group=I/N``, deselect every test whose file is not assigned to group I.
+
+    Runs last, after marker selection (-m), so only the files that still have tests are balanced.
+    """
+    spec = config.getoption('file_group')
+    if not spec:
+        return
+    try:
+        index, count = file_groups.parse_file_group(spec)
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from None
+    files = {file_groups.node_file(item.nodeid) for item in items}
+    groups = file_groups.assign_file_groups(files, file_groups.load_durations(), count)
+    keep = [item for item in items if groups[file_groups.node_file(item.nodeid)] == index - 1]
+    deselected = [item for item in items if groups[file_groups.node_file(item.nodeid)] != index - 1]
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+    items[:] = keep
+
+
+def _is_xdist_worker(config):
+    """True in a pytest-xdist worker process (the controller and plain runs have no workerinput)."""
+    return hasattr(config, 'workerinput')
+
+
+# Per-file time recorder of a run with --file-durations (controller process only), else None.
+# A module-level reference because pytest_runtest_logreport receives no config.
+_FILE_DURATIONS = None
+
+
+def pytest_sessionstart(session):
+    """With ``--file-durations``, start recording per-file times (in the controller only).
+
+    Under pytest-xdist the controller receives every worker's test reports, so recording there
+    alone covers the whole run.
+    """
+    global _FILE_DURATIONS
+    config = session.config
+    if config.getoption('file_durations') and not _is_xdist_worker(config):
+        _FILE_DURATIONS = file_groups.FileDurationRecorder()
+
+
+def pytest_runtest_logreport(report):
+    """Add each test phase's (setup, call, teardown) duration to its file's total, when recording."""
+    if _FILE_DURATIONS is not None:
+        _FILE_DURATIONS.add(report)
+
+
+def pytest_sessionfinish(session):
+    """Write the recorded per-file times to the ``--file-durations`` path."""
+    if _FILE_DURATIONS is not None:
+        _FILE_DURATIONS.write(session.config.getoption('file_durations'))
+
+
+def pytest_terminal_summary(terminalreporter, config):
+    """List the recorded per-file times, longest first, so they can also be read from a CI log."""
+    if _FILE_DURATIONS is not None:
+        terminalreporter.write_sep('=', 'time per test file')
+        for line in _FILE_DURATIONS.summary_lines():
+            terminalreporter.write_line(line)
 
 # Mesh type and logical faces per dimension, for the elliptic parameter builder.
 _ELLIPTIC_MESH_TYPES = {1: 'line', 2: 'rectangle', 3: 'box'}

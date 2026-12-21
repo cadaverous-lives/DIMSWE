@@ -24,7 +24,7 @@ import pytest
 from firedrake import FacetNormal, assemble, dx, inner
 
 from dimswe.dg_forms import normal_component
-from dimswe.optimize import taylor_test
+from dimswe.optimize_common import taylor_test
 from dimswe.timestepping import RK4
 from tests.gradient_helpers import (SOLVER_PARAMETERS, assert_repeatable, assert_taylor_convergence, build_model,
                                     convergence_rates, flat, random_direction, reduced_hessian_taylor_test,

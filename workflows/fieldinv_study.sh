@@ -31,7 +31,7 @@
 #   OBS_FIELDS=all OBS_STRIDE=1 OBS_EVERY=1
 #   SWEEPS=10 CAPS="2 3 5 10 20 500" CAP=5 REFERENCE=2 REFERENCE_MAXITER=2000
 #   SETUPS="A B C" SEEDS="0 1 2" KS="1 4" MAXIT=200
-#   JOBS=32 FORCE=0 VENV=~/venv-firedrake (activated when present) PYTHON=python
+#   JOBS=32 FORCE=0 VENV=$DIMSWE_VENV or ~/venv-firedrake (activated when present) PYTHON=python
 #
 # Arjun's full Test 2B case (64×64, 160 steps, rain onset near step 51):
 #   NX=64 VAPOUR=1.06 NSTEPS=160 LSR_SPINUP=60 bash workflows/fieldinv_study.sh all runs/fieldinv-64
@@ -45,7 +45,7 @@ root=${2:-runs/fieldinv}
 : "${OBS_FIELDS:=all}" "${OBS_STRIDE:=1}" "${OBS_EVERY:=1}"
 : "${SWEEPS:=10}" "${CAPS:=2 3 5 10 20 500}" "${CAP:=5}" "${REFERENCE:=2}" "${REFERENCE_MAXITER:=2000}"
 : "${SETUPS:=A B C}" "${SEEDS:=0 1 2}" "${KS:=1 4}" "${MAXIT:=200}"
-: "${JOBS:=32}" "${FORCE:=0}" "${VENV:=$HOME/venv-firedrake}" "${PYTHON:=python}"
+: "${JOBS:=32}" "${FORCE:=0}" "${VENV:=${DIMSWE_VENV:-$HOME/venv-firedrake}}" "${PYTHON:=python}"
 
 # one thread per run: the runs are many small serial processes, and threaded BLAS/OpenMP in each
 # would oversubscribe the cores

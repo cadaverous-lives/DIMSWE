@@ -598,7 +598,7 @@ the scalable one; the `lagrange` multiplier rows are dense.
 | shared builders | {py:func}`~dimswe.elliptic.build_block_layout`, {py:func}`~dimswe.elliptic.split_arguments`, {py:func}`~dimswe.elliptic.hodge_bilinear_form`, {py:func}`~dimswe.elliptic.riesz_form` |
 | eigenproblems, exact spectra | {py:class}`~dimswe.elliptic_eigen.HodgeLaplacianEigenproblem`, {py:func}`~dimswe.elliptic_eigen.exact_box_eigenvalues` |
 | solver parameters, Riesz maps | {py:func}`~dimswe.elliptic_solvers.get_elliptic_solver_parameters`, {py:func}`~dimswe.elliptic.riesz_form` |
-| coefficients, sensitivities | {py:mod}`dimswe.elliptic_coefficients`, {py:func}`~dimswe.differential_forms.weighted_hodge_fields`, {py:meth}`~dimswe.elliptic.EllipticProblem.solve_adjoint`, {py:meth}`~dimswe.elliptic.EllipticProblem.coefficient_gradient`, {py:class}`~dimswe.optimize.SteadyStateConstrainedOptimization` |
+| coefficients, sensitivities | {py:mod}`dimswe.elliptic_coefficients`, {py:func}`~dimswe.differential_forms.weighted_hodge_fields`, {py:meth}`~dimswe.elliptic.EllipticProblem.solve_adjoint`, {py:meth}`~dimswe.elliptic.EllipticProblem.coefficient_gradient`, {py:class}`~dimswe.optimize_common.SteadyStateConstrainedOptimization` |
 
 ## References
 

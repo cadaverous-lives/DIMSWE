@@ -4,7 +4,7 @@ Every gradient test follows the same pattern:
 
 1. build a model, timestepper and initial state with build_model (or a full adjoint problem,
    including a truth trajectory and optimizer, with setup_problem),
-2. compute Taylor remainders, with dimswe.optimize.taylor_test for objective gradients or with
+2. compute Taylor remainders, with dimswe.optimize_common.taylor_test for objective gradients or with
    form_taylor_test for UFL derivatives of residual forms,
 3. check them with assert_taylor_convergence.
 
@@ -19,8 +19,8 @@ import numpy as np
 
 from dimswe.logger import EmptyLogger
 from dimswe.models import get_model
-from dimswe.numpy_helpers import create_flattened_numpy_arr_from_mixed_function
-from dimswe.optimize import (
+from dimswe.numpy_helpers import create_flattened_numpy_arr_from_mixed_function, create_global_numpy_arr_from_mixed_function
+from dimswe.optimize_common import (
     L2Objective,
     Lagrangian_ODEConstrainedOptimization,
     ObservationL2Objective,
@@ -47,8 +47,12 @@ def flat(function):
     return create_flattened_numpy_arr_from_mixed_function(function).copy()
 
 
-def build_model(cfg=DEFAULT_CFG, parameters=None):
+def build_model(cfg=DEFAULT_CFG, mesh=None, parameters=None):
     """Build a model and timestepper from a cfg file and initialize the state and coefficients.
+
+    mesh: optional mesh to build the model on instead of a new one (get_model's mesh). Runs that
+    are compared rank by rank in parallel must share one: two meshes built from the same cfg
+    need not be distributed over the ranks in the same way.
 
     parameters, if given, is used instead of reading cfg (for parameter dictionaries built in a
     test, such as tests/conftest.make_advection_parameters).
@@ -59,7 +63,7 @@ def build_model(cfg=DEFAULT_CFG, parameters=None):
     if parameters is None:
         parameters = get_parameters(cfg)
     logger = EmptyLogger()
-    model = get_model(parameters, logger, has_dynamics_statistics=False)
+    model = get_model(parameters, logger, has_dynamics_statistics=False, mesh=mesh)
     coeff, coeff_sub, _ = model.get_coeff_var('coeff')
     timestepper = get_timestepper(parameters, model, logger, SOLVER_PARAMETERS)
     x0, x0_sub, _ = model.get_full_var('x0', split_x_and_aux=True)
@@ -81,18 +85,22 @@ def build_model(cfg=DEFAULT_CFG, parameters=None):
     )
 
 
-def setup_problem(nsteps, obs_steps=None, var_weights=None, cfg=DEFAULT_CFG, parameters=None):
+def setup_problem(nsteps, obs_steps=None, var_weights=None, cfg=DEFAULT_CFG, prepare=None, parameters=None):
     """Build an adjoint optimization problem whose truth is the unperturbed model trajectory.
 
     The truth is integrated for nsteps from the cfg's initial condition and coefficients. With
     obs_steps None, the loss is the final-state L2Objective; otherwise it is an
     ObservationL2Objective comparing at obs_steps, optionally with per-variable weights.
 
-    parameters, if given, replaces the cfg file (see build_model).
+    prepare(setup), if given, is called on the build_model namespace before the truth is
+    integrated, for example to replace the initial state (setup.x0_sub) by one away from the
+    kinks of the moist physics. parameters, if given, replaces the cfg file (see build_model).
 
     Returns the build_model namespace extended with objective and optimizer.
     """
     setup = build_model(cfg, parameters=parameters)
+    if prepare is not None:
+        prepare(setup)
     xns, xn_subs, tns = create_states(setup.model, nsteps)
     compute_states(xns, xn_subs, tns, setup.model, setup.timestepper, nsteps, setup.dt, setup.x0, setup.t0)
     if obs_steps is None:
@@ -136,8 +144,17 @@ def perturbed_initial_state(setup, ic_changes):
     return flat(x_new[0])
 
 
+def global_coeffs(coeff):
+    """Return the global coefficient values of a coefficient Function, the same on every rank.
+
+    This is the layout of the optimizer's parameter vector; in serial it equals flat(coeff), but on
+    Firedrake main in parallel a coefficient lives on one rank, so flat() is empty on the others.
+    """
+    return create_global_numpy_arr_from_mixed_function(coeff).copy()
+
+
 def perturbed_coeffs(setup, coeff_changes):
-    """Return the flattened coefficient vector for the cfg's coefficients with changed values.
+    """Return the global coefficient vector for the cfg's coefficients with changed values.
 
     coeff_changes maps forcing-term sections to {name: value}, for example
     {'hyperviscosity': {'c0': 0.05}}.
@@ -147,12 +164,12 @@ def perturbed_coeffs(setup, coeff_changes):
         parameters[section].update(changes)
     coeff_new, coeff_new_sub, _ = setup.model.get_coeff_var('coeff_perturbed')
     setup.model.set_coeffs(parameters, coeff_new_sub)
-    return flat(coeff_new)
+    return global_coeffs(coeff_new)
 
 
 def reduced_taylor_test(make_problem, direction, eps_list=None):
     """Taylor-test a ReducedProblem built by make_problem() and return (eps, remainders, rates)."""
-    from dimswe.optimize import taylor_test
+    from dimswe.optimize_common import taylor_test
 
     return taylor_test(make_problem(), np.asarray(direction, dtype=float), eps_list=eps_list)
 

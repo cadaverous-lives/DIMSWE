@@ -12,5 +12,6 @@ if [ "$#" -lt 1 ]; then
   exit 1
 fi
 
-source ~/venv-firedrake/bin/activate
+# DIMSWE_VENV selects another environment, e.g. DIMSWE_VENV=~/venv-firedrake-main for learned components
+source "${DIMSWE_VENV:-$HOME/venv-firedrake}/bin/activate"
 python -m workflows.compare_optimizers "$@"

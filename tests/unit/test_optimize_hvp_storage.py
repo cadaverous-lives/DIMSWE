@@ -14,7 +14,7 @@ import pytest
 from firedrake import assemble
 
 from dimswe.numpy_helpers import set_mixed_function_from_flattened_array
-from dimswe.optimize import compute_states, compute_states_and_tangents, create_states, create_tangent_states
+from dimswe.optimize_common import compute_states, compute_states_and_tangents, create_states, create_tangent_states
 
 from tests.gradient_helpers import (
     assert_taylor_convergence,

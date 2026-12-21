@@ -10,10 +10,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from dimswe.optimize import (
+from dimswe.optimize_common import ReducedProblem, _ODEConstrainedOptimization
+from dimswe.optimize_scipy import (
     HESSP_METHODS,
-    ReducedProblem,
-    _ODEConstrainedOptimization,
     _lbfgsb_accepts_disp,
     method_supports_bounds,
     method_uses_hessp,

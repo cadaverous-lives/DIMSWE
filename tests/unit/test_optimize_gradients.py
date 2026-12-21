@@ -7,7 +7,7 @@ the parameters are analytic initial-condition parameters differentiated with UFL
 
 import numpy as np
 
-from dimswe.optimize import ParametricInitialCondition
+from dimswe.optimize_common import ParametricInitialCondition
 
 from tests.gradient_helpers import (
     assert_repeatable,
@@ -78,7 +78,7 @@ def test_workflow_model_reproduces_truth_trajectory():
     Coriolis parameter and forcing-term topography stayed zero and the optimized model was not
     the model that made the truth. At the true coefficients the loss must then be exactly zero.
     """
-    from dimswe.optimize import compute_states, create_states
+    from dimswe.optimize_common import compute_states, create_states
     from dimswe.timestepping import get_timestepper
     from workflows.opt_helpers import build_model, copy_function_data
 

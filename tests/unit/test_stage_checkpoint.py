@@ -36,7 +36,7 @@ def setup():
 
 def single_method_optimizer(setup, method):
     """An optimizer on the same objective with one timestepper of the named method (the model's dynamics terms)."""
-    from dimswe.optimize import Lagrangian_ODEConstrainedOptimization
+    from dimswe.optimize_common import Lagrangian_ODEConstrainedOptimization
     from dimswe.timestepping import INTEGRATORS
 
     terms = setup.parameters["timestepping"]["termlist"][0]
@@ -95,7 +95,7 @@ def evaluate(optimizer, mode, point, directions):
 
 
 def test_unknown_checkpoint_modes_are_rejected(setup):
-    from dimswe.optimize import Lagrangian_ODEConstrainedOptimization
+    from dimswe.optimize_common import Lagrangian_ODEConstrainedOptimization
 
     with pytest.raises(ValueError, match="checkpoint"):
         Lagrangian_ODEConstrainedOptimization(setup.model, setup.timestepper, setup.objective, setup.dt,
@@ -103,7 +103,7 @@ def test_unknown_checkpoint_modes_are_rejected(setup):
 
 
 def test_stages_is_the_default_when_the_timestepper_supports_it(setup):
-    from dimswe.optimize import Lagrangian_ODEConstrainedOptimization
+    from dimswe.optimize_common import Lagrangian_ODEConstrainedOptimization
 
     assert setup.timestepper.supports_stage_checkpoint is True
     optimizer = Lagrangian_ODEConstrainedOptimization(setup.model, setup.timestepper, setup.objective, setup.dt)
@@ -116,7 +116,7 @@ def test_stages_is_the_default_when_the_timestepper_supports_it(setup):
 def test_resolve_checkpoint_falls_back_to_states_without_support():
     from types import SimpleNamespace
 
-    from dimswe.optimize import resolve_checkpoint
+    from dimswe.optimize_common import resolve_checkpoint
 
     supported = SimpleNamespace(supports_stage_checkpoint=True)
     unsupported = SimpleNamespace(supports_stage_checkpoint=False)
@@ -180,7 +180,7 @@ def test_hvps_away_from_the_last_gradient_point_recompute(setup):
 
 
 def test_ic_params_problem_with_stage_checkpoint_matches_states(setup):
-    from dimswe.optimize import ParametricInitialCondition
+    from dimswe.optimize_common import ParametricInitialCondition
 
     optimizer = setup.optimizer
     ic_map = ParametricInitialCondition(setup.model, setup.parameters, ["ox", "oy"])

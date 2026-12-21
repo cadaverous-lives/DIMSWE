@@ -8,7 +8,7 @@ The three loss types differ in how often the model output is compared with the t
 - ``trajectory``: integrate over the whole window from one start state and compare every
   ``obs_every`` steps (``obs_every`` equal to the output frequency compares at every truth output).
 
-All of them use dimswe.optimize.ObservationL2Objective; the schedule
+All of them use dimswe.optimize_common.ObservationL2Objective; the schedule
 (workflows.common.build_observation_schedule) decides the blocks and observation steps.
 """
 
@@ -62,7 +62,7 @@ def build_objective(
     states, and the loss is averaged over all observations, so different variables and different
     loss types give losses of comparable size.
     """
-    from dimswe.optimize import ObservationL2Objective
+    from dimswe.optimize_common import ObservationL2Objective
     from workflows.opt_helpers import variable_weights
 
     var_weights = None

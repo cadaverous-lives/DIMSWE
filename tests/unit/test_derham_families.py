@@ -13,16 +13,20 @@ from firedrake import Function, FunctionSpace, VectorFunctionSpace, assemble, dx
 from dimswe.differential_forms import exterior_derivative, form_space
 from dimswe.harmonic_forms import interpolate_or_project
 from dimswe.meshes import FEEC_FAMILIES, family_elements, get_mesh_and_spaces
+from tests.upstream_issues import BDM_CUBE_REASON, finat_bdm_cube_assembly_broken
 
 MESH_FOR_DIM = {1: 'line', 2: 'rectangle', 3: 'box'}
 
 # (family, dim, order) combinations built on Firedrake meshes; 3D cases are the most expensive.
+# The 2D serendipity cases build BDMCE/BDMCF spaces, which a FInAT bug breaks (tests/upstream_issues.py).
+# Not strict: a kernel cache from before the bug can still let them pass.
+_BDM_CUBE_XFAIL = pytest.mark.xfail(finat_bdm_cube_assembly_broken(), reason=BDM_CUBE_REASON, strict=False)
 BUILD_CASES = [
     ('Q', 1, 2), ('Q', 2, 2), ('Q', 3, 1),
     ('P-', 1, 2), ('P-', 2, 2), ('P-', 3, 1),
     ('P+', 2, 2), ('P+', 2, 3), ('P+', 3, 3),
     ('S-', 1, 2),
-    ('S', 2, 2), ('S', 2, 3),
+    pytest.param(('S', 2, 2), marks=_BDM_CUBE_XFAIL), pytest.param(('S', 2, 3), marks=_BDM_CUBE_XFAIL),
 ]
 
 

@@ -1,8 +1,9 @@
 """Version-portable access to Firedrake internals that changed with pyop3 (Firedrake main).
 
-Firedrake main replaced PyOP2 with pyop3, and DIMSWE runs on both the releases and main. Every
-access to an internal whose API changed goes through a helper here (or, for Dat values,
-dimswe.numpy_helpers), so the two code paths live in one place:
+Firedrake main replaced PyOP2 with pyop3. DIMSWE runs on both: the analytic models on releases
+and main, the learned components (dimswe.ml) on main. Every access to an internal whose API
+changed goes through a helper here (or, for Dat values, dimswe.numpy_helpers), so the two code
+paths live in one place:
 
 - field index sets of a mixed space: ``space.dof_dset.field_ises`` (PyOP2) or
   ``space.field_ises`` (pyop3);

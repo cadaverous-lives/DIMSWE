@@ -163,7 +163,7 @@ def test_firedrake_persistent_assembly_matches_assemble_as_coefficients_change()
 
 
 def test_rk_adjoint_steps_use_persistent_assemblers_and_stay_repeatable():
-    from dimswe.optimize import ParametricInitialCondition
+    from dimswe.optimize_common import ParametricInitialCondition
     from tests.gradient_helpers import setup_problem
 
     setup = setup_problem(3, obs_steps=[1, 3])

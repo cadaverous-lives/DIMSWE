@@ -46,7 +46,8 @@ their own blocks (`runs`, `fixed`, `parameters`, `optimizer`, `truth`, …); the
 | {ref}`cfg-output` | yes | yes | yes |
 | {ref}`cfg-plot` | `plot_model.py` only | `plot_model.py` only | no |
 | {ref}`cfg-initial-conditions` | yes | yes ({ref}`cfg-advection-ics`) | no |
-| {ref}`cfg-hyperviscosity`, {ref}`cfg-threewayphysics` | when listed in `model.forcing_terms` | no | no |
+| {ref}`cfg-hyperviscosity`, {ref}`cfg-threewayphysics`, {ref}`cfg-neuralthreewayphysics` | when listed in `model.forcing_terms` | no | no |
+| {ref}`cfg-neural-hamiltonian` | with `model.hamiltonian` `tswe-nn` or `mtswe-nn` | no | no |
 | {ref}`cfg-elliptic` | no | no | yes |
 | {ref}`cfg-elliptic-problem` | no | no | yes (optional) |
 
@@ -56,9 +57,9 @@ their own blocks (`runs`, `fixed`, `parameters`, `optimizer`, `truth`, …); the
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `type` | string | *required* | `advdens-cf-h1`: H1 curl-form formulation (CG velocity). `metriplectic`: CF or LP formulation, chosen by `poisson_bracket`. `advection`: linear advection of differential forms by a prescribed velocity ({ref}`cfg-advection`). `elliptic`: Hodge Laplacian problem. `elliptic-eigen`: Hodge Laplacian eigenproblem. |
-| `hamiltonian` | string | *required* (time-dependent) | `tswe` (thermal shallow water) or `mtswe` (moist thermal shallow water). |
+| `hamiltonian` | string | *required* (time-dependent) | `tswe` (thermal shallow water) or `mtswe` (moist thermal shallow water). `tswe-nn` and `mtswe-nn` (`metriplectic` only, Firedrake main): the same with a learned potential or internal energy, configured by {ref}`cfg-neural-hamiltonian`. |
 | `poisson_bracket` | string | *required* (`metriplectic`) | `cf` (curl form, $H(\mathrm{div})$ velocity) or `lp` (Lie–Poisson, DG momentum). Ignored by `advdens-cf-h1`. |
-| `forcing_terms` | list of strings | *required* (time-dependent) | Terms outside the geometric-mechanics framework, in any combination: `hyperviscosity`, `threewayphysics` (moist physics, `mtswe` only), `dg1limiter` (upwind DG transport of the DG densities and tracers; H1 formulation). Each needs its block below. |
+| `forcing_terms` | list of strings | *required* (time-dependent) | Terms outside the geometric-mechanics framework, in any combination: `hyperviscosity`, `threewayphysics` (moist physics, `mtswe` only), `neuralthreewayphysics` (moist physics with learned rates, `mtswe` only, Firedrake main), `dg1limiter` (upwind DG transport of the DG densities and tracers; H1 formulation). Each needs its block below. |
 | `tracer_names` | list of strings | *required* (time-dependent) | Names of additional advected tracers (for example `[T1, T2]`). Each needs an entry in `initial-conditions.tracer_init_conds`. |
 | `dg_tracer_names` | list of strings | *required* (time-dependent) | Names of additional DG tracers (H1 formulation; use `[]` otherwise), with entries in `initial-conditions.dg_tracer_init_conds`. |
 | `tracer_degrees` | mapping | `{}` | CF/LP only. Form degree `k` (0 to the dimension) of tracers in `tracer_names`; tracers not listed are densities (degree = dimension, DG). Other degrees live in the conforming space of `k`-forms: CG for 0-forms, H(div) or H(curl) for 2D 1-forms, H(curl)/H(div) for 3D 1-/2-forms. 0-forms are transported by centred Galerkin advection (no upwinding). Non-density tracers get an `l2norm_<name>` statistic instead of `total_<name>` and positivity. Rejected by `advdens-cf-h1`. |
@@ -133,6 +134,7 @@ Disks, annuli, balls, surfaces and file meshes are mainly used by the elliptic m
 | `order` | int | *required* | Polynomial order $r$ of the finite element spaces. |
 | `family` | string | *required* | FEEC family: `Q` (tensor product), `P-` / `P+` (simplicial trimmed / full polynomials), `S` (serendipity, 2D, $r\ge2$). `S-` is defined but rejected. See [the discrete spaces](../theory/hodge_laplacian.md#discrete-spaces) for the elements. |
 | `lump_mass` | bool | `false` | Lumped (Gauss–Lobatto–Legendre) mass matrices; `Q` family only, and not for elliptic models. |
+| `quadrature_degree` | int | $3r$ | Without `lump_mass`: the one quadrature degree of every cell and facet integral of the model (brackets, functional-derivative projections, mass matrices, energy). A single rule for all forms keeps the brackets' energy conservation exact; the default is exact for the cubic polynomial terms. Ignored with `lump_mass: true` (the GLL rule is used). |
 | `alpha_s` | float | *required* (CF, LP, `dg1limiter`) | Upwinding weight of the facet terms in the transport operators: `1` is full upwinding, `0` central fluxes. |
 | `upwind_switch` | string | `tanh` | CF/LP: the switch $s$ of the upwind weight $\alpha_s\, s(v\cdot n)$: `tanh` ($\tanh(x/\delta)$), `algebraic` ($x/\sqrt{x^2+\delta^2}$), or `sign` (classical, non-differentiable upwinding). The smooth switches make the adjoints and Hessian-vector products exact also where $v\cdot n$ vanishes. See {ref}`metri-upwind-switch`. (`dg1limiter` always uses `sign`.) |
 | `upwind_width` | float | `0.01` | The fixed velocity scale $\delta > 0$ of the smooth switches, in the model's velocity units. Ignored for `sign`. |
@@ -361,6 +363,49 @@ rain exchange).
 | `L` | float | *required* | Latent-heat parameter ($\beta_2 = gL$). |
 | `treat_as_coeffs` | bool | *required* | `true` makes `gamma_r`, `qprecip` and `L` model coefficients; the values above are then their initial values. |
 | `quadrature_degree` | int | $2r+2$ | Quadrature degree shared by all physics source terms, so total water is conserved. Ignored with `lump_mass: true`. |
+
+(cfg-neuralthreewayphysics)=
+## `neuralthreewayphysics`
+
+Needed when `model.forcing_terms` contains `neuralthreewayphysics`: the moist physics of
+{ref}`cfg-threewayphysics` with learned condensation, evaporation and autoconversion rates (see
+{ref}`metri-learned-physics`). List it in place of `threewayphysics` (also in `timestepping.termlist`). Learned
+components need Firedrake main with JAX ({doc}`../install_firedrake_main`). Unknown keys are rejected.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `mode` | string | `residual` | `residual`: the analytic rates times $\exp(\mathrm{NN}_\theta)$, starting exactly at `threewayphysics`. `rates`: the network gives the rates, `rate_scale` $\cdot$ softplus. |
+| `gamma_r`, `qprecip` | float | *required* (`residual`) | As in `threewayphysics`; not used in `rates` mode. |
+| `L` | float | *required* | Latent-heat parameter ($\beta_2 = gL$). |
+| `treat_as_coeffs` | bool | `true` | The mode's scalar values (`gamma_r`, `qprecip`, `L`, or only `L` in `rates` mode) are model coefficients. The network weights are always trainable parameters. |
+| `hidden` | list of ints | `[32, 32]` | Hidden-layer widths. |
+| `activation` | string | `tanh` | Activation (`tanh`, `softplus`, `swish`, `sigmoid`). |
+| `seed` | int | `0` | Seed of the weight initialization. |
+| `weights_file` | string | none | `.npz` weights saved by `save_params` (or the term's `save_weights`); must match the network configuration. |
+| `rate_scale` | float | $q_0/\Delta t$ | Scale of the learned rates in `rates` mode. |
+| `quadrature_degree` | int | $2r+2$ | Quadrature degree of all physics sources. Ignored with `lump_mass: true` (the GLL rule is used). |
+
+(cfg-neural-hamiltonian)=
+## `neural_hamiltonian`
+
+Needed when `model.hamiltonian` is `tswe-nn` or `mtswe-nn` (a learned potential or internal energy, see
+{ref}`metri-learned-hamiltonians`). Learned components need Firedrake main with JAX
+({doc}`../install_firedrake_main`); other installs raise `IncompatibleFiredrakeError` when the model is
+built. Unknown keys are rejected: the network only sees $h$ and $S$ (and $b$ for `potential`).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `energy_part` | string | `internal` | `internal`: learn $\tfrac12 hS$ (keeps $S b$ analytic). `potential`: learn $\tfrac12 hS + S b$, with $b$ as an input. |
+| `architecture` | string | `residual` | `residual`: analytic term $+ \varepsilon\,\mathrm{NN}_\theta$, starting exactly at the analytic model. `mlp`: the whole learned term is an MLP. `icnn`: an input-convex network, convex in $(h, S)$. |
+| `hidden` | list of ints | `[32, 32]` | Hidden-layer widths. |
+| `activation` | string | `tanh` | MLP activation (`tanh`, `softplus`, `swish`, `sigmoid`); the ICNN uses softplus. |
+| `seed` | int | `0` | Seed of the weight initialization. |
+| `residual_scale` | float | `0.01` | $\varepsilon$ of the residual architecture. |
+| `treat_as_coeffs` | bool | `true` | With `residual`, `residual_scale` is a model coefficient (the value above is its initial value). The network weights are always trainable parameters. |
+| `weights_file` | string | none | `.npz` weights saved by `save_params` (or the Hamiltonian's `save_weights`); must match the network configuration. |
+| `quadrature_degree` | int | $2r+2$ | Degree of the quadrature points the network is evaluated at. Ignored with `lump_mass: true` (the GLL points are used). |
+| `reference_depth`, `reference_buoyancy` | float | the initial condition's `H0`, `g` | Scales $H_0$, $g$ of the features ($h/H_0$, $S/(g h)$; the ICNN uses $S/(g H_0)$, $b/H_0$) and of the energy ($g H_0^2$). Needed when the initial condition does not define them. |
+| `feature_scale` | float | `0.1` | Spread of the normalized features around 1. |
 
 (cfg-elliptic)=
 ## `elliptic`

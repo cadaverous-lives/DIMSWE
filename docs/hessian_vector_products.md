@@ -2,7 +2,7 @@
 
 This note covers steps 1 and 2 of the Hessian-vector-product implementation plan.
 
-1. It maps the existing first-order optimization path in `dimswe/optimize.py` and
+1. It maps the existing first-order optimization path in `dimswe/optimize.py` (now `dimswe/optimize_common.py` and `dimswe/optimize_scipy.py`) and
    `dimswe/timestepping.py`.
 2. It translates the forward-over-adjoint Hessian-vector product of `petsc-opt.pdf`
    (Zhang, Constantinescu and Smith, *PETSc TSAdjoint*, eqs. 2.9-2.11, 2.16) into DIMSWE's
@@ -342,7 +342,7 @@ The resulting HVP is therefore the exact derivative of the discrete gradient tha
 
 **Consistency caveat.** With iterative stage solvers (the production `basic_linear_system` is CG/Jacobi), the stages recomputed in the reverse sweep match the forward pass only to solver tolerance. That is already true of `jac`. `take_tangent_step` also skips the aux initial guess `xn[1]` that `take_forward_step` uses, so with iterative solvers the HVP trajectory differs from `obj`'s at tolerance level. Taylor tests use direct solvers (`tests/gradient_helpers.SOLVER_PARAMETERS`), where all of these agree to round-off.
 
-### 4.3 Implemented helpers (`dimswe/optimize.py`)
+### 4.3 Implemented helpers (`dimswe/optimize_common.py`)
 
 - `create_tangent_states(model, nsteps)` and `compute_states_and_tangents(xns, tns, wns, timestepper, nsteps, dt, x0, w0, t0)`: module level, next to `create_states` / `compute_states`.
 - `Lagrangian_ODEConstrainedOptimization._setup_hvp()`, `_set_coeff_direction(arr)`, `_compute_block_states_and_tangents(block_id, ics_arr, ics_dir_arr)` and `_compute_observation_sources(block_id)`. Step 5's `hessp` composes these with the combined reverse sweep.
@@ -353,7 +353,7 @@ The resulting HVP is therefore the exact derivative of the discrete gradient tha
 
 ## 5. Full-space HVP (step 5, implemented)
 
-In `Lagrangian_ODEConstrainedOptimization` (`dimswe/optimize.py`):
+In `Lagrangian_ODEConstrainedOptimization` (`dimswe/optimize_common.py`):
 
 - `_hvp_sweep(coeffs_arr, ics_arr, coeffs_dir_arr, ics_dir_arr, coeffs0)` is the algorithm of sec. 2.5 with the storage of sec. 4. For each block it calls `_compute_block_states_and_tangents`, then `_compute_observation_sources`, then a combined reverse sweep over `take_second_order_adjoint_step`. It returns `(grad_coeffs, grad_ics, hess_coeffs, hess_ics)`; the gradient part matches `jac`. The coefficient direction is cleared in a `finally` block, so a failed call leaves no stale `theta_dot` behind.
 - `hessp(coeffs_arr, ics_arr, coeffs_dir_arr=None, ics_dir_arr=None, coeffs0=None)` replaces the old placeholder. It takes the point the same way `jac` does and returns `H v` in `jac`'s layout. Direction parts for variables that are not being optimized are ignored.
@@ -426,7 +426,7 @@ optimizer:
 
 First-order methods are only checked for a known name. `ic-field` (no bounds) accepts every HVP method. `ic-params` is bounded when a free parameter has a finite bound, from the spec or from the initial condition's default bounds (`subsaturation` in `[0, 1]`, TODO-thermal-sw-initial-conditions.md §4a). Spec bounds are checked when the spec is loaded, and the defaults in `build_problem` before the job starts. With `use_bounds: false`, `build_problem` skips the start-inside-bounds checks for both targets.
 
-**Validation location.** The workflow validates without Firedrake, so it keeps pure-Python copies of the method tables (`HESSP_METHODS`, `BOUNDED_METHODS`, ...). `tests/unit/test_workflow_optimizer_tables.py` keeps them in sync with `dimswe.optimize`, and checks that anything the workflow accepts also passes the runtime `resolve_hessp_use`. `run_job` forwards `use_hessp`, `use_bounds` and `xtol` to `optimize()`, so the runtime check still applies too.
+**Validation location.** The workflow validates without Firedrake, so it keeps pure-Python copies of the method tables (`HESSP_METHODS`, `BOUNDED_METHODS`, ...). `tests/unit/test_workflow_optimizer_tables.py` keeps them in sync with `dimswe.optimize_scipy`, and checks that anything the workflow accepts also passes the runtime `resolve_hessp_use`. `run_job` forwards `use_hessp`, `use_bounds` and `xtol` to `optimize()`, so the runtime check still applies too.
 
 **Tests.** The pure-Python tests in `tests/integration/test_optimization_workflows.py` check that the defaults are unchanged, that valid second-order specs are accepted, and that every rejection gives a clear message. They also run `load_spec` on copies of the example specs switched to `trust-constr` and `Newton-CG`.
 
@@ -721,3 +721,13 @@ The shared `MassSolver` of section 26 LU-factored its matrix with MUMPS. With `l
 - `mass_inverse` is not a PETSc option: `petsc_solver_parameters` removes it before parameters reach a PETSc solver (the fallback `LinearVariationalSolver`s and projections).
 - Tests: `tests/unit/test_mass_inverse.py` (choice per space and mode, mixed and coupled spaces, agreement with LU to 1e-11).
 
+
+## 29. Network weights (plans/jax-nn-plan.md section 8)
+
+Learned components (`dimswe/ml`, see the neural operator notes in the Sphinx theory pages) add network weights to the parameter vector: `[global coefficient values, θ_1, θ_2, ...]` (`get_parameter_size`), the same on every rank (on Firedrake main a coefficient lives on one rank, so its values are gathered, `create_global_numpy_arr_from_mixed_function`). Each `θ` is one Function on a vector Real space, and Firedrake has no `Argument` on such a space, so the weight gradient cannot come from `derivative(residual, θ, trial)` like the coefficient gradient. Everything else in sections 2-7 is unchanged.
+
+- **First order.** `weights_functional` is the sum of the adjoint-weighted stage residuals of a step. Its weight gradient, a JAX vector-Jacobian product of the cotangents at the quadrature points (`ParameterGradient` in `dimswe/ml/pointwise_operator.py`, an MPI allreduce at the end), is the step's weight increment, next to `delta_grad_rhs` (`_weights_increment`).
+- **Tangents.** The weight directions `δθ` are Functions (`<weights>_direction`, `model.get_network_weight_directions()`) and join the forward pairs (`_forward_pairs`), so the tangent-linear and second-order adjoint forms are built by `directional_derivative` as before. The derivative of a network operator in a `Function` weight direction is a JVP operator, so the `n_points x n_θ` Jacobian is never formed.
+- **Second order.** `weights_functional_dot = directional_derivative(weights_functional, all_pairs)`, along all tangents and second-order adjoints. Its weight gradient (`_weights_hvp_increment`) is the weight part of the HVP increment, by symmetry of the mixed second derivatives. `take_second_order_adjoint_step` returns the coefficient and weight parts in parameter-vector order (`_parameter_increment`).
+- **Optimizer.** `set_numpy_parameters_direction` splits a parameter direction into the coefficient direction and the weight directions, `hessp` buffers have the parameter size, and the combined coefficients + initial-state `hessp` splits at `get_parameter_size()`. So every method of section 7 trains the weights.
+- Tests: `tests/unit/test_parameter_plumbing.py` (gradient and HVP Taylor tests with weights, HVP symmetry, the HVP sweep's gradient against `jac`), the HVP tests in `tests/unit/test_neural_hamiltonian.py` and `tests/unit/test_neural_physics.py`, and `tests/integration/test_learned_components_mpi.py` (gradients and HVPs on two ranks).

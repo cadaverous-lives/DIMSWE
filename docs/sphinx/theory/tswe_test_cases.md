@@ -306,7 +306,7 @@ lake at rest $h + P(b) = H$ and $S = s_0 h$ to round-off. Otherwise $h$ changes 
 initialization is as accurate as before; without topography nothing changes. The moisture densities
 `Qv`, `Qc` and `Qr` of `mtswe` are rescaled like $S$, which keeps uniform mixing ratios uniform. The
 projections of these densities use direct solves; $b$ is fixed model data, also in the `ic-params` map
-({py:class}`~dimswe.optimize.ParametricInitialCondition`), which projects the same expressions.
+({py:class}`~dimswe.optimize_common.ParametricInitialCondition`), which projects the same expressions.
 
 $B_h$ and $B_S$ are mass solves at every stage. With the default iterative auxiliary solvers the lake
 stays at rest to their tolerance, and with direct solves to round-off

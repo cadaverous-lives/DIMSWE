@@ -1,3 +1,6 @@
+import math
+import re
+
 import pytest
 import yaml
 
@@ -204,12 +207,23 @@ def test_optimization_wrappers_use_explicit_mpi_ranks(name):
 
 
 def test_ic_field_target_is_guarded_to_serial():
+    # serial backends (scipy, optax) only; tao and pyrol run the distributed ic-field vector in parallel
     source = (WORKFLOWS / "optimize_params.py").read_text(encoding="utf-8")
-    assert 'spec["target"] == "ic-field" and MPI.COMM_WORLD.Get_size() > 1' in source
+    # every stage of a multi-stage job is checked (section 8.1 of TODO-optimization-backends.md)
+    assert ('serial = [stage.get("backend", "scipy") for stage in optimizer_stages(spec["optimizer"])\n'
+            '              if not method_table(stage)["distributed"]]') in source
+    # the targets with an initial-state field (section 8.3 adds coeffs+ic-field)
+    assert 'spec["target"] in IC_BOUNDS_TARGETS and serial and MPI.COMM_WORLD.Get_size() > 1' in source
+    from workflows.optimize_params import IC_BOUNDS_TARGETS
+
+    assert IC_BOUNDS_TARGETS == ("ic-field", "coeffs+ic-field")
+    from workflows.optimize_params import METHOD_TABLES
+
+    assert [name for name, table in METHOD_TABLES.items() if table["distributed"]] == ["tao", "pyrol"]
 
 
 def test_ic_params_gradient_uses_ufl_derivative_not_finite_differences():
-    source = (PROJECT_ROOT / "dimswe" / "optimize.py").read_text(encoding="utf-8")
+    source = (PROJECT_ROOT / "dimswe" / "optimize_common.py").read_text(encoding="utf-8")
     assert "ufl.derivative(expr, func, direction)" in source
     assert "ic_map.backward(self.jac(" in source
 
@@ -319,19 +333,22 @@ def test_default_plot_fields_include_moisture_and_skip_fixed_fields():
 
 def optimizer_spec_with(**changes):
     """Return the default optimizer spec with changes applied, as load_spec would build it."""
-    from workflows.optimize_params import DEFAULT_OPTIMIZER
+    from workflows.optimize_params import apply_optimizer_defaults
 
-    return {**DEFAULT_OPTIMIZER, **changes}
+    return apply_optimizer_defaults(changes)
 
 
 def test_default_optimizer_spec_is_unchanged_first_order():
-    from workflows.optimize_params import DEFAULT_OPTIMIZER, validate_optimizer_spec
+    from workflows.optimize_params import DEFAULT_OPTIMIZER, apply_optimizer_defaults, validate_optimizer_spec
 
-    assert DEFAULT_OPTIMIZER["method"] == "L-BFGS-B"
+    # null resolves to the backend's default: scipy's is L-BFGS-B for every target, so a spec
+    # without backend or method still runs (and records) L-BFGS-B
+    assert DEFAULT_OPTIMIZER["backend"] == "scipy" and DEFAULT_OPTIMIZER["method"] is None
+    assert apply_optimizer_defaults({})["method"] == "L-BFGS-B"
     assert DEFAULT_OPTIMIZER["use_hessp"] is None
     assert DEFAULT_OPTIMIZER["use_bounds"] is True
     assert DEFAULT_OPTIMIZER["xtol"] is None
-    # null: stages when the timestepper supports it, else states (dimswe.optimize.resolve_checkpoint)
+    # null: stages when the timestepper supports it, else states (dimswe.optimize_common.resolve_checkpoint)
     assert DEFAULT_OPTIMIZER["checkpoint"] is None
     for target in ("coeffs", "ic-params", "ic-field"):
         validate_optimizer_spec(optimizer_spec_with(), target, {})
@@ -504,12 +521,20 @@ def test_bounds_rejection_message_names_the_method_target_and_remedies():
 
 def test_run_job_forwards_second_order_options_to_optimize():
     """run_job needs Firedrake, so check by inspection that the new optimizer options reach optimize()."""
+    # run_job builds History and calls run_optimizer, whose stage_kwargs passes the options (one
+    # function for one stage and for multi-stage jobs, section 8.1 of TODO-optimization-backends.md)
     source = (WORKFLOWS / "optimize_params.py").read_text(encoding="utf-8")
     run_job_source = source[source.index("def run_job("):source.index("def main(")]
-    for text in ('use_hessp=optimizer_spec["use_hessp"]', 'use_bounds=bool(optimizer_spec["use_bounds"])',
-                 'optimizer_spec["xtol"]', "History(names, problem=problem)",
-                 '"optimizer": optimizer_summary(optimizer_spec, result, problem, gtol)'):
+    for text in ("History(names, problem=problem, networks=state.history_networks, state_size=state_size)",
+                 "run_optimizer(", '"optimizer": optimizer_section'):
         assert text in run_job_source, text
+    kwargs_source = source[source.index("def stage_kwargs("):source.index("def run_optimizer(")]
+    for text in ('"use_hessp": stage["use_hessp"]', '"use_bounds": bool(stage["use_bounds"])', 'stage["xtol"]',
+                 '"backend_options": backend_options(stage)'):
+        assert text in kwargs_source, text
+    runner_source = source[source.index("def run_optimizer("):source.index("def write_stage_weights(")]
+    assert "optimize(None, callback=history, return_result=True, problem=problem, **kwargs)" in runner_source
+    assert "optimizer_summary(" in runner_source
 
 
 def second_order_result(**optimizer_changes):
@@ -817,3 +842,478 @@ def test_build_problem_widens_bounds_of_fixed_parameters():
     lb, ub = ic_params_bounds(job, [0.1, 0.2], free=[True, False])
     assert ub[1] == 0.2 and lb[1] == 0.0
 
+
+
+# Phase 4 of TODO-optimization-backends.md (section 8): optimizer.backend and the backend sections.
+
+
+@pytest.mark.parametrize(
+    "changes, target, resolved",
+    [
+        ({"backend": "tao"}, "ic-field", "lmvm"),                       # unbounded: TAO's default
+        ({"backend": "tao"}, "coeffs", "blmvm"),                        # bounded: TAO's bounded default
+        ({"backend": "tao", "method": "bntr"}, "coeffs", "bntr"),
+        ({"backend": "tao", "method": "nls", "use_bounds": False, "xtol": 1.0e-10}, "coeffs", "nls"),
+        ({"backend": "tao", "method": "LMVM"}, "ic-params", "LMVM"),     # names are case-insensitive
+        ({"backend": "pyrol", "method": "trust-region"}, "coeffs", "trust-region"),
+        ({"backend": "pyrol", "method": "newton-krylov"}, "ic-field", "newton-krylov"),
+        ({"backend": "pyrol"}, "coeffs", "lbfgs"),
+        ({"backend": "optax"}, "coeffs", "adam"),
+        ({"backend": "optax", "method": "lbfgs"}, "ic-params", "lbfgs"),
+        ({"backend": "optax", "optax": {"partition": {"coeffs": {"kwargs": {"learning_rate": 0.1}}}}}, "coeffs", "adam"),
+        ({"backend": "optax", "optax": {"partition": {"weights:neural_hamiltonian.weights": {"method": "sgd"}}}},
+         "coeffs", "adam"),
+        ({"backend": "optax", "method": "soap", "weight_decay": 1.0e-6}, "coeffs", "soap"),
+    ],
+)
+def test_backend_specs_are_accepted(changes, target, resolved):
+    from workflows.optimize_params import resolve_method, target_has_bounds, validate_optimizer_spec
+
+    spec = optimizer_spec_with(**changes)
+    validate_optimizer_spec(spec, target, {})
+    assert resolve_method(spec, target_has_bounds(target, spec["use_bounds"], {})) == resolved
+
+
+@pytest.mark.parametrize(
+    "changes, target, message",
+    [
+        ({"backend": "petsc"}, "coeffs", "Unknown optimizer.backend"),
+        ({"backend": "tao", "method": "L-BFGS-B"}, "coeffs", "expected one of the tao methods"),
+        ({"backend": "tao", "method": "lmvm"}, "coeffs", "cannot handle bounds with optimizer.backend tao"),
+        ({"backend": "tao", "method": "lmvm", "use_hessp": True}, "ic-field", "does not use Hessian-vector products"),
+        ({"backend": "tao", "method": "bntr", "use_hessp": False}, "coeffs", "requires Hessian-vector products"),
+        ({"backend": "tao", "tao": {"options": {"tao_type": "bntr"}}}, "coeffs", "choose it with optimizer.method"),
+        ({"backend": "tao", "tao": {"monitor": True}}, "coeffs", "optimizer.tao has unknown keys"),
+        ({"tao": {"options": {"tao_max_it": 5}}}, "coeffs", "optimizer.tao is set, but optimizer.backend is scipy"),
+        ({"backend": "pyrol", "method": "cg"}, "coeffs", "cannot handle bounds"),
+        ({"backend": "pyrol", "method": "newton-krylov"}, "coeffs", "cannot handle bounds"),
+        ({"backend": "pyrol", "pyrol": {"parameters": [1, 2]}}, "coeffs", "must be a mapping of ROL parameters"),
+        ({"backend": "optax", "method": "lbfgs"}, "coeffs", "cannot handle bounds"),
+        ({"backend": "optax", "optax": {"kwargs": {"learning_rate": 0.1}}}, "coeffs", "optimizer.optax.learning_rate"),
+        ({"backend": "optax", "optax": {"learning_rate": -1.0}}, "coeffs", "must be a positive number"),
+        ({"backend": "optax", "optax": {"patience": 2.5}}, "coeffs", "must be a positive integer"),
+        ({"backend": "optax", "optax": {"partition": {"ic": {"kwargs": {}}}}}, "coeffs", "matches no segment"),
+        ({"backend": "optax", "optax": {"partition": {"coeffs": {"lr": 0.1}}}}, "coeffs", "{method, kwargs, schedule}"),
+        ({"backend": "optax", "optax": {"partition": {"coeffs": {"method": "lbfgs"}}}}, "coeffs", "method must be one of"),
+        ({"backend": "optax", "method": "lbfgs", "use_bounds": False, "optax": {"clip_norm": 1.0}}, "coeffs",
+         "does not take optimizer.optax.clip_norm"),
+        ({"backend": "optax", "method": "adamw", "weight_decay": 1.0e-4}, "coeffs", "decayed twice"),
+        ({"backend": "optax", "method": "soap", "weight_decay": 1.0e-4, "optax": {"kwargs": {"weight_decay": 0.01}}},
+         "coeffs", "decayed twice"),
+        ({"backend": "optax", "weight_decay": 1.0e-4, "optax": {"partition": {"weights": {"method": "adamw"}}}},
+         "coeffs", "decayed twice"),
+    ],
+)
+def test_invalid_backend_specs_are_rejected(changes, target, message):
+    from workflows.optimize_params import validate_optimizer_spec
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        validate_optimizer_spec(optimizer_spec_with(**changes), target, {})
+
+
+def test_optax_schedule_names_are_checked():
+    pytest.importorskip("optax")
+    from workflows.optimize_params import validate_optimizer_spec
+
+    good = {"name": "exponential_decay", "kwargs": {"init_value": 0.1, "transition_steps": 100, "decay_rate": 0.5}}
+    validate_optimizer_spec(optimizer_spec_with(backend="optax", optax={"schedule": good}), "coeffs", {})
+    for section in ({"schedule": {"name": "nope"}},
+                    {"partition": {"coeffs": {"schedule": {"name": "nope"}}}}):
+        with pytest.raises(ValueError, match="is not a function of optax.schedules"):
+            validate_optimizer_spec(optimizer_spec_with(backend="optax", optax=section), "coeffs", {})
+
+
+def test_backend_sections_get_their_defaults_and_become_backend_options():
+    from workflows.optimize_params import BACKEND_SECTION_DEFAULTS, apply_optimizer_defaults, backend_options
+
+    scipy = apply_optimizer_defaults({})
+    assert backend_options(scipy) is None and not any(name in scipy for name in ("tao", "pyrol", "optax"))
+    tao = apply_optimizer_defaults({"backend": "tao", "tao": {"options": {"tao_ls_type": "armijo"}}})
+    assert tao["method"] is None   # TAO's default depends on the bounds, so the job resolves it
+    assert backend_options(tao) == {"options": {"tao_ls_type": "armijo"}}
+    pyrol = apply_optimizer_defaults({"backend": "pyrol"})
+    assert pyrol["pyrol"] == BACKEND_SECTION_DEFAULTS["pyrol"] and pyrol["method"] == "lbfgs"
+    assert backend_options(pyrol) == {}
+    optax = apply_optimizer_defaults({"backend": "optax", "optax": {"learning_rate": 0.01, "clip_norm": 1.0,
+                                                                    "kwargs": {"b1": 0.8}}})
+    assert backend_options(optax) == {"kwargs": {"b1": 0.8, "learning_rate": 0.01}, "clip_norm": 1.0}
+    # optax's L-BFGS sets its step with a line search, so it gets no learning rate unless one is given
+    lbfgs = apply_optimizer_defaults({"backend": "optax", "method": "lbfgs"})
+    assert backend_options(lbfgs) == {"kwargs": {}}
+
+
+def test_relative_gtol_uses_the_backends_gradient_norm():
+    from workflows.optimize_params import optimizer_gtol
+
+    report = {"grad_max": 3.0, "grad_norm": 5.0}
+    assert optimizer_gtol(optimizer_spec_with(), report) == pytest.approx(3.0e-6)                  # scipy: max-norm
+    for backend in ("tao", "pyrol", "optax"):
+        assert optimizer_gtol(optimizer_spec_with(backend=backend), report) == pytest.approx(5.0e-6)  # 2-norm
+    assert optimizer_gtol(optimizer_spec_with(backend="tao", tolerance="absolute"), report) == 1.0e-6
+
+
+def test_optimizer_summary_records_backend_and_its_result_fields():
+    from types import SimpleNamespace
+
+    from workflows.optimize_params import optimizer_summary
+
+    spec = {**optimizer_spec_with(backend="tao"), "method": "bntr"}
+    result = SimpleNamespace(success=True, status=4, message="CONVERGED_GATOL", nit=6, hessp_used=True,
+                             tao_type="bntr", tao_reason=3, gnorm=1.0e-9)
+    summary = optimizer_summary(spec, result, SimpleNamespace(nfev=7, njev=7, nhvp=30), gtol=1.0e-8)
+    assert (summary["backend"], summary["method"], summary["ftol"]) == ("tao", "bntr", None)
+    assert summary["tao"] == {"options": {}}
+    assert summary["backend_result"] == {"tao_type": "bntr", "tao_reason": 3, "gnorm": 1.0e-9}
+    # scipy keeps ftol and has no backend_result
+    scipy = optimizer_summary(optimizer_spec_with(), SimpleNamespace(success=True, status=0, message="ok", nit=3),
+                              SimpleNamespace(nfev=4, njev=4), gtol=1.0e-8)
+    assert scipy["backend"] == "scipy" and scipy["ftol"] == 1.0e-10 and "backend_result" not in scipy
+
+
+def test_ftol_is_reported_unused_by_tao_and_pyrol(capsys):
+    from workflows.optimize_params import validate_optimizer_spec
+
+    validate_optimizer_spec(optimizer_spec_with(backend="tao"), "coeffs", {})
+    assert "ftol" not in capsys.readouterr().out
+    validate_optimizer_spec(optimizer_spec_with(backend="pyrol", ftol=1.0e-14), "coeffs", {})
+    assert "optimizer.ftol is not used by the pyrol backend" in capsys.readouterr().out
+    validate_optimizer_spec(optimizer_spec_with(backend="optax", ftol=1.0e-14), "coeffs", {})
+    assert "ftol" not in capsys.readouterr().out
+
+
+def test_bounded_ic_params_resolve_to_the_backends_bounded_method():
+    """A null method resolves per backend from the bounds (as the job does), so bounded ic-params get blmvm."""
+    from workflows.optimize_params import bounded_method_message, ignores_bounds, resolve_method
+
+    tao = optimizer_spec_with(backend="tao")
+    assert resolve_method(tao, True) == "blmvm" and not ignores_bounds(tao, "blmvm")
+    assert ignores_bounds(tao, "lmvm") and ignores_bounds(tao, "nls")
+    # scipy's first-order methods keep scipy's warn-and-ignore behaviour
+    assert not ignores_bounds(optimizer_spec_with(), "CG") and ignores_bounds(optimizer_spec_with(), "Newton-CG")
+    message = bounded_method_message("lmvm", "ic-params", "tao")
+    for text in ("lmvm", "optimizer.backend tao", "blmvm", "bntr", "optimizer.use_bounds: false"):
+        assert text in message, text
+
+
+def test_pyrol_parameter_file_is_resolved_against_the_spec(tmp_path):
+    from workflows.optimize_params import load_spec
+
+    (tmp_path / "rol.yaml").write_text("ROL: {Step: {Trust Region: {Initial Radius: 2.0}}}\n", encoding="utf-8")
+    spec = load_spec(write_example_with_optimizer(
+        tmp_path, "optimize_ic_params.cfg", {"backend": "pyrol", "method": "lbfgs", "pyrol": {"parameter_file": "rol.yaml"}}))
+    assert spec["optimizer"]["pyrol"]["parameter_file"] == str((tmp_path / "rol.yaml").resolve())
+    with pytest.raises(ValueError, match="does not exist"):
+        load_spec(write_example_with_optimizer(
+            tmp_path, "optimize_ic_params.cfg", {"backend": "pyrol", "method": "lbfgs", "pyrol": {"parameter_file": "missing.yaml"}}))
+
+
+# Backend examples (section 8): each solves the problem of a SciPy example with another backend.
+BACKEND_EXAMPLES = [
+    ("optimize_coeff.cfg", "optimize_coeff_tao.cfg", "tao", "blmvm"),
+    ("optimize_coeff.cfg", "optimize_coeff_pyrol_linmore.cfg", "pyrol", "trust-region"),
+    ("optimize_ic_field.cfg", "optimize_ic_field_tao.cfg", "tao", "lmvm"),
+    ("optimize_ic_field.cfg", "optimize_ic_field_pyrol.cfg", "pyrol", "lbfgs"),
+    ("optimize_nn_hamiltonian.cfg", "optimize_nn_hamiltonian_optax_adam.cfg", "optax", "adam"),
+    ("optimize_nn_hamiltonian.cfg", "optimize_nn_hamiltonian_optax_soap.cfg", "optax", "soap"),
+    ("optimize_nn_hamiltonian.cfg", "optimize_nn_hamiltonian_tao_bntr.cfg", "tao", "bntr"),
+    ("optimize_elliptic.cfg", "optimize_elliptic_tao_bntr.cfg", "tao", "bntr"),
+]
+
+
+@pytest.mark.parametrize("base, example, backend, method", BACKEND_EXAMPLES)
+def test_backend_examples_solve_their_base_problem(base, example, backend, method):
+    """Only optimization_name and the optimizer section differ, so compare_optimizers pairs the jobs."""
+    first = yaml.safe_load((WORKFLOWS / "examples" / base).read_text(encoding="utf-8"))
+    second = yaml.safe_load((WORKFLOWS / "examples" / example).read_text(encoding="utf-8"))
+    assert (second["optimizer"]["backend"], second["optimizer"]["method"]) == (backend, method)
+    assert first["optimization_name"] != second["optimization_name"]
+    for key in sorted((set(first) | set(second)) - {"optimizer", "optimization_name"}):
+        assert first.get(key) == second.get(key), key
+
+
+@pytest.mark.parametrize("base, example, backend, method", BACKEND_EXAMPLES)
+def test_backend_examples_pass_validation(base, example, backend, method):
+    from workflows.optimize_params import load_spec, load_steady_spec
+
+    loader = load_steady_spec if "elliptic" in example else load_spec
+    spec = loader(WORKFLOWS / "examples" / example)
+    assert (spec["optimizer"]["backend"], spec["optimizer"]["method"]) == (backend, method)
+
+
+def test_backend_examples_are_listed_in_the_workflow_readme():
+    readme = (WORKFLOWS / "README.md").read_text(encoding="utf-8")
+    for _, example, _, _ in BACKEND_EXAMPLES:
+        assert f"examples/{example}" in readme, example
+
+
+def test_ftol_null_is_only_allowed_where_it_is_unused():
+    from workflows.optimize_params import validate_optimizer_spec
+
+    for backend in ("tao", "pyrol"):
+        validate_optimizer_spec(optimizer_spec_with(backend=backend, ftol=None), "ic-field", {})
+    for backend in ("scipy", "optax"):
+        with pytest.raises(ValueError, match="optimizer.ftol must be a nonnegative number"):
+            validate_optimizer_spec(optimizer_spec_with(backend=backend, ftol=None), "ic-field", {})
+    with pytest.raises(ValueError, match="optimizer.ftol must be a nonnegative number"):
+        validate_optimizer_spec(optimizer_spec_with(ftol=-1.0), "coeffs", {})
+
+
+# Phase 4b (section 8.1): multi-stage runs.
+
+
+def test_stages_merge_the_top_level_keys_and_backend_sections():
+    from workflows.optimize_params import apply_optimizer_defaults, optimizer_stages, validate_optimizer_spec
+
+    spec = apply_optimizer_defaults({
+        "gtol": 1.0e-7, "maxiter": 50, "weight_decay": 1.0e-6,
+        "optax": {"learning_rate": 1.0e-2},
+        "stages": [{"backend": "optax", "method": "adam", "maxiter": 200, "optax": {"patience": 30}},
+                   {"backend": "tao", "method": "bntr"}]})
+    first, second = optimizer_stages(spec)
+    assert (first["backend"], first["method"], first["maxiter"], first["gtol"]) == ("optax", "adam", 200, 1.0e-7)
+    # the top-level optax section is the default of the optax stage, merged with the stage's own
+    assert first["optax"]["learning_rate"] == 1.0e-2 and first["optax"]["patience"] == 30
+    assert (second["backend"], second["method"], second["maxiter"]) == ("tao", "bntr", 50)
+    assert second["tao"] == {"options": {}} and "optax" not in second
+    # job-level keys reach every stage, and the top level keeps them
+    assert first["weight_decay"] == second["weight_decay"] == spec["weight_decay"] == 1.0e-6
+    assert "optax" not in spec
+    validate_optimizer_spec(spec, "coeffs", {})
+    # a job without stages is its own single stage
+    single = apply_optimizer_defaults({})
+    assert optimizer_stages(single) == [single]
+
+
+@pytest.mark.parametrize(
+    "optimizer, message",
+    [
+        ({"stages": []}, "non-empty list of stage mappings"),
+        ({"stages": {"backend": "tao"}}, "non-empty list of stage mappings"),
+        ({"stages": [{"stages": [{}]}]}, "cannot be nested"),
+        ({"stages": [{"backend": "tao", "checkpoint": "states"}]}, "stages[0] has unknown keys ['checkpoint']"),
+        ({"stages": [{"backend": "tao", "optax": {"learning_rate": 0.1}}]}, "stages[0].optax is set, but the stage's backend is tao"),
+        ({"pyrol": {"parameters": {}}, "stages": [{"backend": "tao"}]}, "optimizer.pyrol is set, but no stage uses backend pyrol"),
+        ({"stages": [{"backend": "tao"}, {"backend": "nope"}]}, "stages[1]: Unknown optimizer.backend"),
+        ({"stages": [{"backend": "tao", "tao": {"monitor": 1}}]}, "stages[0]: optimizer.tao has unknown keys"),
+    ],
+)
+def test_invalid_stages_are_rejected_when_the_spec_is_loaded(optimizer, message):
+    from workflows.optimize_params import apply_optimizer_defaults
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        apply_optimizer_defaults(optimizer)
+
+
+def test_each_stage_is_validated_for_its_backend():
+    from workflows.optimize_params import apply_optimizer_defaults, validate_optimizer_spec
+
+    # TAO lmvm cannot handle the bounds of the coeffs target, even after a stage that can
+    spec = apply_optimizer_defaults({"stages": [{"backend": "optax"}, {"backend": "tao", "method": "lmvm"}]})
+    with pytest.raises(ValueError, match=re.escape("optimizer.stages[1]: optimizer.method lmvm cannot handle bounds")):
+        validate_optimizer_spec(spec, "coeffs", {})
+    # adamw with optimizer.weight_decay is rejected in the stage that uses it
+    spec = apply_optimizer_defaults({"weight_decay": 1.0e-4,
+                                     "stages": [{"backend": "optax", "method": "adamw"}, {"backend": "tao"}]})
+    with pytest.raises(ValueError, match=re.escape("optimizer.stages[0]: optax adamw")):
+        validate_optimizer_spec(spec, "coeffs", {})
+
+
+def test_history_records_the_stage_of_each_iteration():
+    from workflows.optimize_params import History
+
+    history = History(["a.b"])
+    history(0, [1.0], 2.0, 0.5)
+    history.set_stage(1)
+    history(1, [1.5], 1.0, 0.1)
+    assert "stage" not in history.rows[0] and history.rows[1]["stage"] == 1
+
+
+def test_multi_stage_example_solves_the_nn_problem():
+    """Only optimization_name and the optimizer section differ from the single-optimizer NN example."""
+    from workflows.optimize_params import load_spec, optimizer_stages
+
+    base = yaml.safe_load((WORKFLOWS / "examples" / "optimize_nn_hamiltonian.cfg").read_text(encoding="utf-8"))
+    chain = yaml.safe_load((WORKFLOWS / "examples" / "optimize_nn_hamiltonian_adam_then_bntr.cfg").read_text(encoding="utf-8"))
+    for key in sorted((set(base) | set(chain)) - {"optimizer", "optimization_name"}):
+        assert base.get(key) == chain.get(key), key
+    stages = optimizer_stages(load_spec(WORKFLOWS / "examples" / "optimize_nn_hamiltonian_adam_then_bntr.cfg")["optimizer"])
+    assert [(stage["backend"], stage["method"]) for stage in stages] == [("optax", "adam"), ("tao", "bntr")]
+    readme = (WORKFLOWS / "README.md").read_text(encoding="utf-8")
+    assert "examples/optimize_nn_hamiltonian_adam_then_bntr.cfg" in readme and "  stages:" in readme
+
+
+# Phase 4c (section 8.2): bounds on initial-state components (ic_bounds).
+
+
+def test_ic_bounds_are_normalized_and_make_ic_field_bounded():
+    from workflows.optimize_params import normalize_ic_bounds, target_has_bounds
+
+    bounds = normalize_ic_bounds("ic-field", {"h": [0.0, None], "S": [None, 1.0e5]})
+    assert bounds == {"h": [0.0, math.inf], "S": [-math.inf, 1.0e5]}
+    assert target_has_bounds("ic-field", True, {}, ic_bounds=bounds)
+    assert not target_has_bounds("ic-field", True, {}) and not target_has_bounds("ic-field", False, {}, ic_bounds=bounds)
+    assert normalize_ic_bounds("ic-field", None) == {}
+
+
+@pytest.mark.parametrize(
+    "target, ic_bounds, message",
+    [
+        ("ic-params", {"h": [0.0, None]}, "bound ic-params parameters with parameters.<name>.bounds"),
+        ("coeffs", {"h": [0.0, None]}, "needs target ic-field"),
+        ("ic-field", {"h": [1.0, 0.0]}, "low < high"),
+        ("ic-field", {"h": [0.0, 0.0]}, "low < high"),
+        ("ic-field", {"h": 0.0}, "must be [low, high]"),
+        ("ic-field", {"h": [0.0, None, 1.0]}, "must be [low, high]"),
+        ("ic-field", [["h", 0.0]], "must map state variables"),
+    ],
+)
+def test_invalid_ic_bounds_are_rejected(target, ic_bounds, message):
+    from workflows.optimize_params import normalize_ic_bounds
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        normalize_ic_bounds(target, ic_bounds)
+
+
+@pytest.mark.parametrize(
+    "changes, accepted",
+    [
+        ({}, True),                                               # SciPy L-BFGS-B handles bounds
+        ({"method": "trust-constr"}, True),
+        ({"method": "Newton-CG"}, False),                         # an HVP method that ignores bounds
+        ({"backend": "tao"}, True),                               # null resolves to blmvm
+        ({"backend": "tao", "method": "bntr"}, True),
+        ({"backend": "tao", "method": "lmvm"}, False),            # strict bounds
+        ({"backend": "pyrol", "method": "newton-krylov"}, False),
+        ({"backend": "optax"}, True),                             # projection
+        ({"use_bounds": False}, False),                           # ic_bounds would be ignored
+    ],
+)
+def test_ic_bounds_follow_the_method_rules(changes, accepted):
+    from workflows.optimize_params import normalize_ic_bounds, validate_optimizer_spec
+
+    bounds = normalize_ic_bounds("ic-field", {"h": [0.0, None]})
+    spec = optimizer_spec_with(**changes)
+    if accepted:
+        validate_optimizer_spec(spec, "ic-field", {}, bounds)
+    else:
+        with pytest.raises(ValueError, match="cannot handle bounds|would be ignored"):
+            validate_optimizer_spec(spec, "ic-field", {}, bounds)
+
+
+def test_load_spec_keeps_ic_bounds(tmp_path):
+    from workflows.optimize_params import load_spec
+
+    path = write_example_with_optimizer(tmp_path, "optimize_ic_field.cfg", {})
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["ic_bounds"] = {"h": [0.0, None]}
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert load_spec(path)["ic_bounds"] == {"h": [0.0, math.inf]}
+    data["optimizer"]["method"] = "Newton-CG"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="bounded by ic_bounds"):
+        load_spec(path)
+
+
+def test_bounded_ic_field_example_differs_only_in_name_bounds_and_optimizer():
+    from workflows.optimize_params import load_spec
+
+    base = yaml.safe_load((WORKFLOWS / "examples" / "optimize_ic_field.cfg").read_text(encoding="utf-8"))
+    bounded = yaml.safe_load((WORKFLOWS / "examples" / "optimize_ic_field_tao_bounded.cfg").read_text(encoding="utf-8"))
+    for key in sorted((set(base) | set(bounded)) - {"optimizer", "optimization_name", "ic_bounds"}):
+        assert base.get(key) == bounded.get(key), key
+    spec = load_spec(WORKFLOWS / "examples" / "optimize_ic_field_tao_bounded.cfg")
+    assert spec["ic_bounds"] == {"h": [0.0, math.inf]} and spec["optimizer"]["method"] == "blmvm"
+    assert "examples/optimize_ic_field_tao_bounded.cfg" in (WORKFLOWS / "README.md").read_text(encoding="utf-8")
+
+
+# Phase 4d (section 8.3): the coeffs+ic-field target.
+
+
+def write_combined_spec(tmp_path, parameters, **changes):
+    """A coeffs+ic-field spec built from examples/optimize_ic_field.cfg, written to tmp_path."""
+    data = yaml.safe_load((WORKFLOWS / "examples" / "optimize_ic_field.cfg").read_text(encoding="utf-8"))
+    data.update({"target": "coeffs+ic-field", "parameters": parameters, **changes})
+    path = tmp_path / "combined.cfg"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return path
+
+
+def test_combined_target_takes_coefficients_and_initial_condition_seeds(tmp_path):
+    from workflows.optimize_params import load_spec, target_has_bounds
+
+    spec = load_spec(write_combined_spec(tmp_path, {
+        "hyperviscosity.c0": {"initial": 0.05, "bounds": [0.01, 0.2]},
+        "initial-conditions.ox": {"initial": 0.11}},
+        ic_bounds={"h": [0.0, None]}, optimizer={"backend": "tao"}))
+    assert spec["target"] == "coeffs+ic-field" and spec["ic_bounds"] == {"h": [0.0, math.inf]}
+    # bounded by the coefficient bounds, so TAO's default is blmvm
+    assert target_has_bounds("coeffs+ic-field", True, spec["parameters"])
+    from workflows.optimize_params import resolve_method
+
+    assert resolve_method(spec["optimizer"], True) == "blmvm"
+
+
+@pytest.mark.parametrize(
+    "parameters, changes, message",
+    [
+        ({"initial-conditions.ox": {"initial": 0.11}}, {}, "needs a free coefficient or a trained network"),
+        ({"hyperviscosity.c0": {"fixed": 0.05}}, {}, "needs a free coefficient or a trained network"),
+        ({"hyperviscosity.c0": 0.05, "initial-conditions.ox": {"initial": 0.11, "bounds": [0.0, 1.0]}}, {},
+         "only set the initial guess"),
+        ({"hyperviscosity.c0": 0.05}, {"window": {"start_index": 1, "num_steps": 4}}, "window.start_index 0"),
+        ({"hyperviscosity.c0": 0.05}, {"losses": [{"type": "windowed", "window_steps": 2}]}, "not supported for target"),
+        ({"hyperviscosity.c0": 0.05}, {"truth": {"manifest": "x.yaml", "mode": "joint"}}, "only supported for the coeffs"),
+        ({"hyperviscosity.c0": 0.05}, {"optimizer": {"backend": "tao", "method": "lmvm"}}, "cannot handle bounds"),
+    ],
+)
+def test_invalid_combined_specs_are_rejected(tmp_path, parameters, changes, message):
+    from workflows.optimize_params import load_spec
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        load_spec(write_combined_spec(tmp_path, parameters, **changes))
+
+
+def test_validation_cases_of_the_combined_target(tmp_path):
+    """validate.py re-applies the optimal coefficients and starts from optimal_ic.h5."""
+    from workflows.validate import case_parameters, initial_state_setter
+
+    truth = {"hyperviscosity": {"c0": 0.07, "s": 3.2, "treat_as_coeffs": False},
+             "initial-conditions": {"ox": 0.1, "oy": 0.1}}
+    result = {"target": "coeffs+ic-field",
+              "parameters": {"hyperviscosity.c0": {"initial": 0.05, "optimal": 0.069, "free": True}},
+              "initial_guess_parameters": {"initial-conditions.ox": 0.11}}
+    optimal = case_parameters(result, "optimal", truth)
+    assert optimal["hyperviscosity"]["c0"] == 0.069 and optimal["hyperviscosity"]["treat_as_coeffs"] is False
+    assert optimal["initial-conditions"]["ox"] == 0.1
+    guess = case_parameters(result, "initial-guess", truth)
+    assert guess["hyperviscosity"]["c0"] == 0.05 and guess["initial-conditions"]["ox"] == 0.11
+    assert initial_state_setter(result, "optimal", tmp_path) is not None
+    assert initial_state_setter({"target": "coeffs"}, "optimal", tmp_path) is None
+
+
+def test_combined_example_and_readme():
+    from workflows.optimize_params import load_spec
+
+    spec = load_spec(WORKFLOWS / "examples" / "optimize_nn_hamiltonian_ic_field_tao.cfg")
+    assert spec["target"] == "coeffs+ic-field" and spec["truth"]["mode"] == "per-run"
+    readme = (WORKFLOWS / "README.md").read_text(encoding="utf-8")
+    assert "examples/optimize_nn_hamiltonian_ic_field_tao.cfg" in readme and "| `coeffs+ic-field` |" in readme
+
+
+# Phase 5 (section 3.7): optimizer.inner_product.
+
+
+def test_inner_product_is_a_job_level_choice():
+    from workflows.optimize_params import apply_optimizer_defaults, validate_optimizer_spec
+
+    for value in ("l2", "auto", "diagonal"):
+        validate_optimizer_spec(optimizer_spec_with(inner_product=value, backend="tao"), "ic-field", {})
+    with pytest.raises(ValueError, match="optimizer.inner_product must be one of l2, auto, diagonal"):
+        validate_optimizer_spec(optimizer_spec_with(inner_product="L2"), "ic-field", {})
+    # it changes the problem's variables, so it is set once for all stages
+    with pytest.raises(ValueError, match="stages\\[0\\] has unknown keys \\['inner_product'\\]"):
+        apply_optimizer_defaults({"stages": [{"backend": "tao", "inner_product": "auto"}]})
+    staged = apply_optimizer_defaults({"inner_product": "auto", "stages": [{"backend": "tao"}, {"backend": "pyrol"}]})
+    assert all(stage["inner_product"] == "auto" for stage in staged["stages"])
+    staged = apply_optimizer_defaults({"inner_product": "diagonal", "stages": [{"backend": "tao"}, {"backend": "scipy"}]})
+    assert all(stage["inner_product"] == "diagonal" for stage in staged["stages"])

@@ -4,7 +4,7 @@
 
 - **API surface.** `dimswe/` has about 40 modules (~14.5k lines) plus `dimswe/plotting/`. `dimswe/__init__.py` re-exports most modules with `from .x import *`.
 - **Docstring coverage is uneven.**
-  - The newer elliptic and optimization modules have Google-style docstrings with `Args:` / `Returns:`: `elliptic*.py`, `optimize.py`, `timestepping.py`, `meshes.py`, `assembly.py`, `boundary_conditions.py`.
+  - The newer elliptic and optimization modules have Google-style docstrings with `Args:` / `Returns:`: `elliptic*.py`, `optimize_common.py`, `optimize_scipy.py`, `timestepping.py`, `meshes.py`, `assembly.py`, `boundary_conditions.py`.
   - The core geometric-mechanics modules have none: `poisson_brackets.py`, `metric_brackets.py`, `hamiltonians.py`, `entropies.py`, `dynamics.py`, `dissipation.py`, `initial_conditions.py`, `operators.py`, `parameters.py`, `output.py`, `diagnostics.py`, `statistics.py`, `logger.py`.
 - **Existing prose:**
   - `README.md` (design overview)
@@ -122,7 +122,7 @@ docs/
    3. Infrastructure: `parameters.py`, `output.py`, `diagnostics.py`, `statistics.py`, `logger.py`, `numpy_helpers.py`, `profiling.py`.
    4. Plotting: `dimswe/plotting/*`.
    5. Workflows: `workflows/*.py`.
-   6. Completing the partially documented modules: `timestepping.py`, `optimize.py`, `assembly.py`, `meshes.py` and the `elliptic*` modules.
+   6. Completing the partially documented modules: `timestepping.py`, `optimize_common.py`, `assembly.py`, `meshes.py` and the `elliptic*` modules.
 
    - Done: all 57 modules of `dimswe/`, `dimswe/plotting/` and `workflows/` now have module, class and function docstrings (423 added, most by four parallel subagents, all reviewed afterwards).
      - Checks: static scans (no imports) show no missing docstrings, a clean reST lint, and an unchanged AST outside the docstrings.

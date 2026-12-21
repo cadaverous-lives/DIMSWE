@@ -125,7 +125,7 @@ def test_ic_parameter_gradient_of_the_profile_centre():
     This is the gradient the optimize_advection_ic example needs: the profile parameters stay
     symbolic in the initial condition, so ParametricInitialCondition differentiates them.
     """
-    from dimswe.optimize import ParametricInitialCondition, taylor_test
+    from dimswe.optimize_common import ParametricInitialCondition, taylor_test
     from tests.gradient_helpers import assert_taylor_convergence, setup_problem
     parameters = make_advection_parameters(2, [{'name': 'rho'}, {'name': 'phi', 'degree': 0}], n=6, order=1,
                                            ics={'width': 0.3, 'cx': 0.0, 'cy': 0.0, 'direction': [1.0, 0.4]})

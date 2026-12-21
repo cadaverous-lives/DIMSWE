@@ -322,7 +322,7 @@ Conclusions so far:
 - **Cost model.** jac 1 forward + 1 adjoint pass, hessp 1 tangent + 1 SOA (`COST_MODEL_STAGE_PASSES_CHECKPOINT`). `profile_hvp.py --checkpoint stages` profiles it.
 - **Tests.** `tests/unit/test_stage_checkpoint.py` checks that gradients and HVPs (LieSplit and single RK4, coefficient + initial-state directions, and `ic-params`) match `states` to 1e-10. It also checks the fallback away from the `jac` point, that `obj` elsewhere is harmless, and the stage-pass counts.
 - **Profiled** (section 2.3, after A1/A2): steady hessp 16.84 → 7.50 s (-55%), jac 9.79 → 7.90 s (7.31 s without a one-off). The stage passes match the model.
-- **Default.** The tests, the `states` and `stages` baseline checks, the end-to-end comparison and the memory check all passed. `stages` is now the default wherever the timestepper supports it: `checkpoint=None`, resolved by `dimswe.optimize.resolve_checkpoint`; `optimizer.checkpoint: null` in the workflows. `states` stays available for memory-bound windows.
+- **Default.** The tests, the `states` and `stages` baseline checks, the end-to-end comparison and the memory check all passed. `stages` is now the default wherever the timestepper supports it: `checkpoint=None`, resolved by `dimswe.optimize_common.resolve_checkpoint`; `optimizer.checkpoint: null` in the workflows. `states` stays available for memory-bound windows.
 - **Still to do:** save a new baseline with the faster times (`optimizer_baseline.sh 4 --save`).
 
 The original descriptions follow.

@@ -174,14 +174,19 @@ def interpolate_or_project(expr, V, target=None):
     return f
 
 
-def l2_project(expr, target):
-    """Explicit L2 projection of expr into the space of target (in place, LU solve)."""
+def l2_project(expr, target, measure=dx):
+    """Explicit L2 projection of expr into the space of target (in place, LU solve).
+
+    measure is the cell measure of the mass matrix and the right-hand side (default plain dx,
+    with UFL's estimated quadrature degree). Pass a model's spaces.dx to get exactly the
+    projection its forms compute (DeRhamComplex gives it one fixed degree).
+    """
     V = target.function_space()
     # Indexed sub-spaces of mixed spaces are collapsed to their own space for the solve.
     Vc = V.collapse() if getattr(V, 'index', None) is not None else V
     u, v = TrialFunction(Vc), TestFunction(Vc)
     result = Function(Vc)
-    solve(inner(u, v) * dx == inner(expr, v) * dx, result, solver_parameters=_PROJECTION_SOLVER)
+    solve(inner(u, v) * measure == inner(expr, v) * measure, result, solver_parameters=_PROJECTION_SOLVER)
     target.dat.data[:] = result.dat.data_ro
     return target
 
@@ -293,7 +298,8 @@ def project_rhs_orthogonal_to_harmonic(rhs, basis, u_index=None, bcs=(), measure
             Mh = assemble(inner(h, TestFunction(h.function_space())) * measure)
             for bc in bcs:
                 # Leave the BC rows of the rhs alone.
-                Mh.dat.data[bc.nodes] = 0.0
+                # (bc.nodes includes halo nodes in parallel: index the data with halos)
+                Mh.dat.data_with_halos[bc.nodes] = 0.0
             _axpy(block, -c, Mh)
         projected = rhs
     else:

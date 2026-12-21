@@ -42,7 +42,8 @@ jobs:
 
     - name: Install documentation tools
       run: |
-        pip install sphinx furo myst-parser sphinx-copybutton pyyaml pytest
+        # jax: the dimswe.ml pages import it for real here (conf.py mocks it only when it is missing)
+        pip install sphinx furo myst-parser sphinx-copybutton pyyaml pytest jax
 
     - name: Build HTML (warnings are errors)
       env:

@@ -12,6 +12,8 @@ base class, and two concrete subclasses:
 ``model.forcing_terms``.
 """
 from .hamiltonians import ThermalShallowWater_Hamiltonian_CF, ThermalShallowWater_Hamiltonian_LP
+from .neural_hamiltonians import NeuralThermalShallowWater_Hamiltonian_CF, NeuralThermalShallowWater_Hamiltonian_LP
+from .neural_physics import NeuralThreeWayPhysics
 from .variables import ThermalShallowWaterVariables_CF_H1, MoistThermalShallowWaterVariables_CF_H1
 from .variables import ThermalShallowWaterVariables_CF, MoistThermalShallowWaterVariables_CF
 from .variables import ThermalShallowWaterVariables_LP, MoistThermalShallowWaterVariables_LP
@@ -31,10 +33,45 @@ from .dg_forms import UpwindSwitch
 
 from firedrake import Constant, inner, assemble
 
+LEARNED_HAMILTONIAN_SUFFIX = '-nn'
+
+
+def split_hamiltonian_name(name):
+    """Split model.hamiltonian into (analytic name, learned).
+
+    'tswe-nn' and 'mtswe-nn' select the analytic 'tswe'/'mtswe' variables with a learned potential
+    or internal energy (dimswe.neural_hamiltonians, plans/jax-nn-plan.md section 4).
+    """
+    if name.endswith(LEARNED_HAMILTONIAN_SUFFIX):
+        return name[:-len(LEARNED_HAMILTONIAN_SUFFIX)], True
+    return name, False
+
+
+def thermal_shallow_water_hamiltonian(form, vars, spaces, parameters, initcond, learned):
+    """Build the CF or LP thermal shallow-water Hamiltonian, analytic or with a learned energy.
+
+    Args:
+        form: 'cf' or 'lp'.
+        vars: the variable set.
+        spaces: the DIMSWE spaces.
+        parameters: the configuration (the learned Hamiltonian reads its 'neural_hamiltonian' block).
+        initcond: the initial condition (default reference scales of the learned Hamiltonian).
+        learned: build ``NeuralThermalShallowWater_Hamiltonian_CF`` or ``_LP`` instead of the analytic class.
+    """
+    if form == 'cf':
+        if learned:
+            return NeuralThermalShallowWater_Hamiltonian_CF(vars, spaces, parameters, initcond)
+        return ThermalShallowWater_Hamiltonian_CF(vars, spaces)
+    if learned:
+        return NeuralThermalShallowWater_Hamiltonian_LP(vars, spaces, parameters, initcond)
+    return ThermalShallowWater_Hamiltonian_LP(vars, spaces)
+
+
 def get_forcing_terms(parameters, vars, spaces, initcond):
     """Instantiate and return the list of forcing-term objects requested in ``model.forcing_terms``.
 
-    Supported names are ``'hyperviscosity'``, ``'threewayphysics'`` and ``'dg1limiter'``.
+    Supported names are ``'hyperviscosity'``, ``'threewayphysics'``, ``'neuralthreewayphysics'``
+    (learned rates, Firedrake main) and ``'dg1limiter'``.
     (The former ``'cgtransport'`` term is gone: the H1 dynamics transport the CG tracers of
     ``model.tracer_names`` themselves, and the CF/LP brackets transport all tracers.)
 
@@ -53,6 +90,8 @@ def get_forcing_terms(parameters, vars, spaces, initcond):
             forcing_terms.append(Hyperviscosity(parameters, vars, spaces))
         elif forcing_term == 'threewayphysics':
             forcing_terms.append(ThreeWayPhysics(parameters, vars, spaces, initcond))
+        elif forcing_term == 'neuralthreewayphysics':
+            forcing_terms.append(NeuralThreeWayPhysics(parameters, vars, spaces, initcond))
         elif forcing_term == 'dg1limiter':
             forcing_terms.append(DG1LimiterTransport(parameters, vars, spaces))
         else:
@@ -261,7 +300,7 @@ class Model():
 
         Each model class chooses the family of initial conditions it supports. This is also used to
         rebuild the initial condition with different parameters, for example symbolic parameter
-        values in dimswe.optimize.ParametricInitialCondition.
+        values in dimswe.optimize_common.ParametricInitialCondition.
         """
         raise NotImplementedError
 
@@ -395,6 +434,60 @@ class Model():
         """Return characteristic scaling factors for the optimizable coefficients."""
         return self.dynamics.get_coeff_scaling_factors()
 
+    # --- network weights and the parameter vector [scalar coefficients, network weights] ---
+
+    def has_network_weights(self):
+        """Return True if any component trains network weights (dimswe.ml)."""
+        return self.dynamics.has_network_weights()
+
+    def has_parameters(self):
+        """Return True if there are scalar coefficients or network weights to optimize."""
+        return self.dynamics.has_parameters()
+
+    def get_network_weights(self):
+        """Return the network weights Functions (vector Real spaces), in parameter order."""
+        return self.dynamics.get_network_weights()
+
+    def get_network_weight_names(self):
+        """Return '<owner>.<name>' labels of the network weights, in parameter order."""
+        return self.dynamics.get_network_weight_names()
+
+    def get_networks(self):
+        """Return the network of each weights Function (None if unknown), in parameter order."""
+        return self.dynamics.get_networks()
+
+    def get_network_weight_directions(self):
+        """Return the tangent / Hessian direction Functions of the network weights."""
+        return self.dynamics.get_network_weight_directions()
+
+    def set_numpy_weight_directions(self, values):
+        """Set the weight directions from one 1-D array (None zeroes them)."""
+        self.dynamics.set_numpy_weight_directions(values)
+
+    def get_weights_size(self):
+        """Return the total number of network weights."""
+        return self.dynamics.get_weights_size()
+
+    def get_numpy_weights(self):
+        """Return all network weights as one 1-D numpy array (the same on every rank)."""
+        return self.dynamics.get_numpy_weights()
+
+    def set_numpy_weights(self, values):
+        """Set all network weights from one 1-D numpy array (layout of get_numpy_weights)."""
+        self.dynamics.set_numpy_weights(values)
+
+    def get_parameter_size(self):
+        """Return the length of the parameter vector (scalar coefficients, then network weights)."""
+        return self.dynamics.get_parameter_size()
+
+    def get_parameter_bounds(self):
+        """Return (lb, ub) for the parameter vector; network weights are unbounded."""
+        return self.dynamics.get_parameter_bounds()
+
+    def get_parameter_scaling_factors(self):
+        """Return scaling factors for the parameter vector; network weights use 1."""
+        return self.dynamics.get_parameter_scaling_factors()
+
 class AdvDensModel(Model):
     """Shared base of the thermal shallow-water models (H1, CF and LP; dry and moist).
 
@@ -453,6 +546,9 @@ class AdvDensH1Model(AdvDensModel):
 
     def __init__(self, parameters, logger, has_dynamics_statistics=True, mesh=None):
         """Initialize the H1 curl-form advected-density model from parameters."""
+        if split_hamiltonian_name(parameters['model']['hamiltonian'])[1]:
+            raise ValueError("hamiltonian " + parameters['model']['hamiltonian'] + " needs projected functional "
+                             "derivatives, which model.type advdens-cf-h1 does not have; use model.type metriplectic")
         for key in ('tracer_degrees', 'tracer_complexes', 'boundary_conditions'):
             if parameters['model'].get(key):
                 raise ValueError("model." + key + " is only supported by the metriplectic (CF/LP) models, "
@@ -486,7 +582,8 @@ class MetriplecticModel(AdvDensModel):
 
     Builds a model with a Poisson bracket (CF or LP, chosen by ``model.poisson_bracket``)
     and an empty metric bracket via ``MetriplecticDynamics``.  Supports the ``tswe``
-    and ``mtswe`` Hamiltonians with either ``cf`` or ``lp`` Poisson brackets.
+    and ``mtswe`` Hamiltonians with either ``cf`` or ``lp`` Poisson brackets, and their
+    learned-energy versions ``tswe-nn`` and ``mtswe-nn`` (``neural_hamiltonian`` block).
 
     Args:
         parameters: nested config dict.
@@ -496,7 +593,7 @@ class MetriplecticModel(AdvDensModel):
     """
     def create_initcond(self, parameters):
         """Advected-density initial conditions for the advected-density Hamiltonians."""
-        if parameters['model']['hamiltonian'] in ['tswe', 'mtswe', 'ce']:
+        if split_hamiltonian_name(parameters['model']['hamiltonian'])[0] in ['tswe', 'mtswe', 'ce']:
             return get_advdens_initcond(parameters)
         raise ValueError("no initial conditions for hamiltonian " + parameters['model']['hamiltonian'])
 
@@ -514,25 +611,25 @@ class MetriplecticModel(AdvDensModel):
         tracer_forms = {'tracer_degrees': parameters['model'].get('tracer_degrees') or {},
                         'tracer_complexes': parameters['model'].get('tracer_complexes') or {},
                         'dim': parameters['mesh']['dim']}
+        # tswe-nn / mtswe-nn: the same variables, with a learned potential or internal energy
+        hamiltonian_name, learned = split_hamiltonian_name(parameters['model']['hamiltonian'])
         if parameters['model']['poisson_bracket'] == 'cf':
-            if parameters['model']['hamiltonian'] == 'tswe':
+            if hamiltonian_name == 'tswe':
                 vars = ThermalShallowWaterVariables_CF(self.spaces, parameters['model']['tracer_names'], **tracer_forms)
-                hamiltonian = ThermalShallowWater_Hamiltonian_CF(vars, self.spaces)
-            elif parameters['model']['hamiltonian'] == 'mtswe':
+            elif hamiltonian_name == 'mtswe':
                 vars = MoistThermalShallowWaterVariables_CF(self.spaces, parameters['model']['tracer_names'], **tracer_forms)
-                hamiltonian = ThermalShallowWater_Hamiltonian_CF(vars, self.spaces)
             else:
                 raise ValueError("hamiltonian " + parameters['model']['hamiltonian'] + " is unknown")
+            hamiltonian = thermal_shallow_water_hamiltonian('cf', vars, self.spaces, parameters, self.initcond, learned)
             bracket_cls = CurlForm_AdvectedQuantities_Bracket
         elif parameters['model']['poisson_bracket'] == 'lp':
-            if parameters['model']['hamiltonian'] == 'tswe':
+            if hamiltonian_name == 'tswe':
                 vars = ThermalShallowWaterVariables_LP(self.spaces, parameters['model']['tracer_names'], **tracer_forms)
-                hamiltonian = ThermalShallowWater_Hamiltonian_LP(vars, self.spaces)
-            elif parameters['model']['hamiltonian'] == 'mtswe':
+            elif hamiltonian_name == 'mtswe':
                 vars = MoistThermalShallowWaterVariables_LP(self.spaces, parameters['model']['tracer_names'], **tracer_forms)
-                hamiltonian = ThermalShallowWater_Hamiltonian_LP(vars, self.spaces)
             else:
                 raise ValueError("hamiltonian " + parameters['model']['hamiltonian'] + " is unknown")
+            hamiltonian = thermal_shallow_water_hamiltonian('lp', vars, self.spaces, parameters, self.initcond, learned)
             bracket_cls = LiePoisson_AdvectedQuantities_Bracket
         else:
             raise ValueError("poisson bracket " + parameters['model']['poisson_bracket'] + " is unknown")
@@ -547,11 +644,11 @@ class MetriplecticModel(AdvDensModel):
 
         self.has_dynamics_statistics=has_dynamics_statistics
         if has_dynamics_statistics:
-            if parameters['model']['poisson_bracket'] == 'cf' and parameters['model']['hamiltonian'] in ['tswe', 'mtswe', 'ce']:
+            if parameters['model']['poisson_bracket'] == 'cf' and hamiltonian_name in ['tswe', 'mtswe', 'ce']:
                 self.statistics = AdvDensStatistics_CF(self.spaces, hamiltonian, vars, self.initcond, parameters['timestepping']['num_steps'] // parameters['output']['stat_freq'] + 1,
                                                        boundary=self.boundary, alpha_s=UpwindSwitch.from_parameters(parameters['spatial-discretization']))
                 self.diagnostics = AdvDensDiagnostics_CF(self.spaces, hamiltonian, vars, self.initcond, parameters['mesh']['dim'], boundary=self.boundary)
-            elif parameters['model']['poisson_bracket'] == 'lp' and parameters['model']['hamiltonian'] in ['tswe', 'mtswe', 'ce']:
+            elif parameters['model']['poisson_bracket'] == 'lp' and hamiltonian_name in ['tswe', 'mtswe', 'ce']:
                 self.statistics = AdvDensStatistics_LP(self.spaces, hamiltonian, vars, self.initcond, parameters['timestepping']['num_steps'] // parameters['output']['stat_freq'] + 1,
                                                        boundary=self.boundary, alpha_s=UpwindSwitch.from_parameters(parameters['spatial-discretization']))
                 self.diagnostics = AdvDensDiagnostics_LP(self.spaces, hamiltonian, vars, self.initcond, parameters['mesh']['dim'], boundary=self.boundary)

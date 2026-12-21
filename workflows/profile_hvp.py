@@ -118,6 +118,8 @@ WORK_REGIONS = STAGE_KINDS + (
     "update",
     "gradient increments",
     "hessian increments",
+    "weights gradient increments",
+    "weights hessian increments",
     "lambda increment solve",
     "lambda_dot increment solve",
     "loss",
@@ -323,6 +325,24 @@ def stage_passes(record: dict[str, Any], nsteps: int, nsubsteps: int, recompute_
     return result
 
 
+# regions of the learned (JAX) operators, dimswe.ml. They are nested inside the work regions (a stage
+# solve or increment evaluates the operators of its forms), so they are reported separately.
+LEARNED_OPERATOR_REGIONS = ("jax operator inputs", "jax operator evaluation", "jax operator vjp")
+
+
+def learned_operator_breakdown(record: dict[str, Any]) -> dict[str, Any]:
+    """Return seconds, shares and calls of the learned-operator regions of one call ({} without them).
+
+    calls counts evaluations that were not answered from the operator cache: feature
+    interpolations for "jax operator inputs", JAX batches for "jax operator evaluation".
+    """
+    totals = profiling_module().totals_by_name(strip_top(record["regions"], record["label"]))
+    total = record["seconds"]
+    return {name: {"seconds": totals[name]["seconds"], "calls": totals[name]["calls"],
+                   "share": totals[name]["seconds"] / total if total > 0 else 0.0}
+            for name in LEARNED_OPERATOR_REGIONS if name in totals}
+
+
 def breakdown(record: dict[str, Any]) -> dict[str, Any]:
     """Return seconds and shares of the work regions of one call, plus the uninstrumented rest.
 
@@ -443,6 +463,7 @@ def summarize(records: list[dict[str, Any]], nsteps: int, nsubsteps: int,
         "cost_model_ratios": dict(cost_model(recompute_stages, checkpoint_stages)[1]),
         "stage_passes_per_substep": {},
         "breakdown": {},
+        "learned_operators": {},
         "stage_costs": {},
     }
     for kind in EVALUATION_KINDS:
@@ -452,6 +473,9 @@ def summarize(records: list[dict[str, Any]], nsteps: int, nsubsteps: int,
         summary["stage_passes_per_substep"][kind] = stage_passes(record, nsteps, nsubsteps, recompute_stages,
                                                                  checkpoint_stages)
         summary["breakdown"][kind] = breakdown(record)
+        learned = learned_operator_breakdown(record)
+        if learned:
+            summary["learned_operators"][kind] = learned
         # EVALUATION_KINDS starts with obj, so its forward passes are the reference for later kinds
         summary["stage_costs"][kind] = stage_costs(record, summary["stage_costs"].get("obj"))
     first_hessp = next((record for record in records if record["kind"] == "hessp"), None)
@@ -494,6 +518,10 @@ def format_summary(summary: dict[str, Any]) -> str:
         for name, entry in categories.items():
             if entry["share"] >= 0.005:
                 lines.append(f"  {name:<28} {entry['seconds']:10.3f} s {entry['share']:7.1%}")
+    for kind, regions in summary.get("learned_operators", {}).items():
+        lines.append(f"Steady-state {kind}, learned operators (inside the regions above):")
+        for name, entry in regions.items():
+            lines.append(f"  {name:<28} {entry['seconds']:10.3f} s {entry['share']:7.1%}  {int(entry['calls']):7d} calls")
     hessp_costs = summary["stage_costs"].get("hessp", {})
     if hessp_costs:
         lines.append("Cost of one stage pass in hessp, relative to a forward pass of the same sub-integrator "

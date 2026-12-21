@@ -25,7 +25,7 @@ def setup():
 
 def make_problem(setup, cache):
     """Return (ic_map, ReducedProblem, full starting point) for 'ic-params' with or without the cache."""
-    from dimswe.optimize import ParametricInitialCondition
+    from dimswe.optimize_common import ParametricInitialCondition
 
     ic_map = ParametricInitialCondition(setup.model, setup.parameters, PARAM_NAMES, cache=cache)
     params = ic_map.get_initial_values(setup.parameters) + np.array([0.01, -0.005])

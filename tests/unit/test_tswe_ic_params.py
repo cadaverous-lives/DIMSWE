@@ -16,7 +16,7 @@ model, as ``test_optimize_gradients.py`` does for ``ox``/``oy``:
 import pytest
 import numpy as np
 
-from dimswe.optimize import ParametricInitialCondition
+from dimswe.optimize_common import ParametricInitialCondition
 from dimswe.parameters import get_parameters
 
 from tests.gradient_helpers import (assert_repeatable, assert_taylor_convergence, flat, reduced_taylor_test,

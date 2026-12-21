@@ -11,8 +11,11 @@ only in optimization_name and optimizer settings. Each row records::
 
     optimization, job, problem          where the job came from and which problem it solves
     target, loss, truth_runs
-    method, use_hessp, hessp_used       optimizer method and whether HVPs reached scipy
-    success, status, message            scipy's outcome
+    backend, method                     optimizer backend (scipy for results written before
+                                        backends) and method; a multi-stage job joins its
+                                        stages' backends and methods with '+' 
+    use_hessp, hessp_used               whether HVPs were requested and reached the backend
+    success, status, message            the backend's outcome
     nit, nfev, njev, nhvp               optimizer iterations, and actual objective, gradient and
                                         Hessian-vector-product evaluations
     initial_loss, final_loss
@@ -73,7 +76,7 @@ COMPARISON_YAML = "optimizer-comparison.yaml"
 # leading columns of every comparison row, in order; per-parameter error columns follow
 COMPARISON_COLUMNS = (
     "optimization", "job", "problem", "target", "loss", "truth_runs",
-    "method", "use_hessp", "hessp_used", "success", "status", "message",
+    "backend", "method", "use_hessp", "hessp_used", "success", "status", "message",
     "nit", "nfev", "njev", "nhvp",
     "initial_loss", "final_loss", "loss_reduction", "optimize_seconds",
     "final_loss_vs_best", "nmethods",
@@ -81,7 +84,7 @@ COMPARISON_COLUMNS = (
 
 # columns of the printed table: the metrics the comparison is about, without the long message
 TABLE_COLUMNS = (
-    "problem", "optimization", "method", "success", "nit", "nfev", "njev", "nhvp",
+    "problem", "optimization", "backend", "method", "success", "nit", "nfev", "njev", "nhvp",
     "final_loss", "final_loss_vs_best", "optimize_seconds",
 )
 
@@ -128,6 +131,8 @@ def comparison_row(job_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
         "target": target,
         "loss": result.get("loss_label", ""),
         "truth_runs": " ".join(str(name) for name in result.get("truth_runs") or []),
+        # results written before optimizer backends ran scipy
+        "backend": optimizer.get("backend", "scipy"),
         "method": optimizer.get("method", ""),
         "use_hessp": optimizer.get("use_hessp"),
         "hessp_used": bool(optimizer.get("hessp_used", False)),
@@ -182,8 +187,8 @@ def group_by_problem(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any
 
 
 def sort_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return the rows sorted by problem, then optimization name and method, so pairs are adjacent."""
-    return sorted(rows, key=lambda row: (row["problem"], row["optimization"], str(row["method"])))
+    """Return the rows sorted by problem, then optimization name, backend and method, so pairs are adjacent."""
+    return sorted(rows, key=lambda row: (row["problem"], row["optimization"], str(row["backend"]), str(row["method"])))
 
 
 def collect_comparison_rows(targets: list[str]) -> list[dict[str, Any]]:
@@ -207,18 +212,31 @@ def rows_for_job_dirs(job_dirs: list[Path]) -> list[dict[str, Any]]:
     return sort_rows(add_problem_comparisons(rows))
 
 
+def job_label(row: dict[str, Any]) -> str:
+    """Return a job's label in the rankings: '<optimization>/<backend>:<method>'.
+
+    A multi-stage job (section 8.1 of TODO-optimization-backends.md) records its backends and
+    methods joined by '+', and is labelled '<optimization>/<backend>:<method>+<backend>:<method>'.
+    """
+    backends, methods = str(row["backend"]).split("+"), str(row["method"]).split("+")
+    if len(backends) != len(methods):
+        return f"{row['optimization']}/{row['backend']}:{row['method']}"
+    return f"{row['optimization']}/" + "+".join(f"{b}:{m}" for b, m in zip(backends, methods))
+
+
 def best_by(problem_rows: list[dict[str, Any]], column: str) -> list[str]:
     """Return the labels of the jobs with the lowest finite value of column (ties included).
 
-    Labels are '<optimization>/<method>', so jobs with the same method from different roots
-    stay distinguishable. Returns an empty list when no job has a finite value.
+    Labels are '<optimization>/<backend>:<method>' (job_label), so jobs with the same method from
+    different roots or backends stay distinguishable. Returns an empty list when no job has a
+    finite value.
     """
     values = [(as_float(row[column]), row) for row in problem_rows]
     finite = [value for value, _ in values if math.isfinite(value)]
     if not finite:
         return []
     lowest = min(finite)
-    return [f"{row['optimization']}/{row['method']}" for value, row in values if value == lowest]
+    return [job_label(row) for value, row in values if value == lowest]
 
 
 def comparison_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -274,7 +292,7 @@ def format_comparison_table(rows: list[dict[str, Any]], columns: tuple[str, ...]
 
 
 # metrics recorded per job in a baseline; optimize_seconds is recorded too, but only checked on request
-BASELINE_METRICS = ("method", "target", "success", "status", "nit", "nfev", "njev", "nhvp", "initial_loss", "final_loss")
+BASELINE_METRICS = ("backend", "method", "target", "success", "status", "nit", "nfev", "njev", "nhvp", "initial_loss", "final_loss")
 # evaluation counts checked against the baseline with --count-rtol
 BASELINE_COUNTS = ("nit", "nfev", "njev", "nhvp")
 
@@ -308,7 +326,8 @@ def check_against_baseline(rows: list[dict[str, Any]], baseline: dict[str, Any],
     Each job of the baseline is looked up by '<optimization>/<job>'. A job regresses if
 
     - it is missing from rows,
-    - its method or target changed (the comparison would be meaningless),
+    - its backend, method or target changed (the comparison would be meaningless; baselines
+      written before backends are scipy runs),
     - it converged (success true) in the baseline but not now,
     - any of nit, nfev, njev, nhvp exceeds the baseline value by more than count_rtol
       (relatively) plus one evaluation, which absorbs round-off changes in the line searches,
@@ -327,7 +346,8 @@ def check_against_baseline(rows: list[dict[str, Any]], baseline: dict[str, Any],
         if row is None:
             regressions.append(f"{key}: missing from the compared jobs")
             continue
-        changed = [name for name in ("method", "target") if row[name] != expected.get(name)]
+        expected = {"backend": "scipy", **expected}
+        changed = [name for name in ("backend", "method", "target") if row[name] != expected.get(name)]
         if changed:
             regressions.append(f"{key}: {', '.join(changed)} changed from the baseline "
                                f"({[expected.get(name) for name in changed]} -> {[row[name] for name in changed]})")

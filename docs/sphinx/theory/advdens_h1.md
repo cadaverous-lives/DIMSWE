@@ -126,7 +126,8 @@ applied.
 **Moist physics** ({py:class}`~dimswe.physics.ThreeWayPhysics`, `threewayphysics`, moist model only)
 exchanges water between $Q_v$, $Q_c$ and $Q_r$ and adds the matching source to $S$. All its source terms use
 one quadrature rule (`threewayphysics.quadrature_degree`, default $2r + 2$, or the GLL rule with
-`lump_mass`), so that total water is conserved.
+`lump_mass`), so that total water is conserved. `neuralthreewayphysics` is the same with learned rates
+(see {ref}`metri-learned-physics`).
 
 (h1-time)=
 ## Time integration
@@ -149,4 +150,6 @@ See {ref}`cfg-timestepping` for the options.
 
 - The linearized dynamics (`linear_rhs`) are not implemented for the H1 dynamics, the hyperviscosity, the
   DG1 transport or the moist physics.
+- The learned Hamiltonians (`tswe-nn`, `mtswe-nn`) are not available: their functional derivatives live at
+  quadrature points and must be projected, while this model differentiates the raw $B$ expressions.
 - The 3D diagnostics of the H1 model are not implemented.

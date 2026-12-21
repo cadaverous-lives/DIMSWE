@@ -30,7 +30,6 @@ if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from workflows.common import (
-    deep_copy_parameters,
     find_job_dirs,
     dump_yaml,
     is_fixed_field,
@@ -87,20 +86,25 @@ def case_parameters(result: dict[str, Any], case: str, truth_parameters: dict[st
     """Build the parameters of a validation run: the truth cfg with the case's parameter values.
 
     Using the truth cfg as the base (rather than optimal.cfg alone) keeps each truth run's own
-    non-optimized settings when an optimization was done jointly over several truth runs.
+    non-optimized settings when an optimization was done jointly over several truth runs. A job
+    with learned components also gets its model_changes (the model it trained) and, per network,
+    the case's weights file (workflows.learned.parameters_for_case).
     """
     from workflows.common import set_by_dotted_path
+    from workflows.learned import parameters_for_case
 
-    parameters = deep_copy_parameters(truth_parameters)
-    if result["target"] in ("coeffs", "ic-params"):
+    parameters = parameters_for_case(truth_parameters, result, case)
+    if result["target"] in ("coeffs", "ic-params", "coeffs+ic-field"):
         for name, entry in result["parameters"].items():
             value = entry["optimal"] if case == "optimal" else entry["initial"]
             set_by_dotted_path(parameters, name, value)
             section = name.split(".")[0]
-            if result["target"] == "coeffs":
+            if result["target"] in ("coeffs", "coeffs+ic-field"):
                 # validation runs use plain parameters, not coefficients
                 parameters[section]["treat_as_coeffs"] = False
-    elif case == "initial-guess":
+    if result["target"] in ("ic-field", "coeffs+ic-field") and case == "initial-guess":
+        # the state itself comes from initial_guess_ic.h5 (initial_state_setter); the parameters
+        # that seeded it are set too, so the run's cfg describes the guess
         for name, value in result["initial_guess_parameters"].items():
             set_by_dotted_path(parameters, name, value)
     return parameters
@@ -255,8 +259,12 @@ def field_groups(model: Any, compared: list[str]) -> dict[str, list[str]]:
 
 
 def initial_state_setter(result: dict[str, Any], case: str, job_dir: Path) -> Any:
-    """Return a run_model initial_state callback for ic-field jobs, or None."""
-    if result["target"] != "ic-field":
+    """Return a run_model initial_state callback for jobs that optimize the initial state, or None.
+
+    ic-field and coeffs+ic-field jobs start their validation runs from optimal_ic.h5 (or, for
+    the initial-guess case, initial_guess_ic.h5).
+    """
+    if result["target"] not in ("ic-field", "coeffs+ic-field"):
         return None
     from workflows.opt_helpers import OPTIMAL_IC_NAME, load_state_into
 
@@ -345,7 +353,8 @@ def summary_row(result: dict[str, Any], plan: dict[str, Any], summary: dict[str,
     evaluation counts (nit, nfev, njev, nhvp, hessp_used), so first- and second-order runs can be
     compared from summary.csv alone. The previously existing columns keep their names and order;
     the method and HVP columns are appended after nfev. Results written before HVP support have no
-    method, njev, nhvp or hessp_used entries; they default to empty, 0, 0 and False.
+    method, njev, nhvp or hessp_used entries; they default to empty, 0, 0 and False. Results written
+    before optimizer backends have no backend entry; it defaults to scipy.
     """
     optimizer = result["optimizer"]
     row: dict[str, Any] = {
@@ -363,7 +372,11 @@ def summary_row(result: dict[str, Any], plan: dict[str, Any], summary: dict[str,
         "njev": optimizer.get("njev", 0),
         "nhvp": optimizer.get("nhvp", 0),
         "hessp_used": optimizer.get("hessp_used", False),
+        # the optimizer backend; results written before backends ran scipy
+        "backend": optimizer.get("backend", "scipy"),
     }
+    for block, entry in (result.get("networks") or {}).items():
+        row[f"{block}__weights_change"] = entry["change_norm"] if plan["case"] == "optimal" else 0.0
     for name, entry in (result.get("parameters") or {}).items():
         row[f"{name}__true"] = entry.get("true", float("nan"))
         row[f"{name}__value"] = entry["optimal"] if plan["case"] == "optimal" else entry["initial"]

@@ -28,6 +28,44 @@ from .variables import (WELL_BALANCED_DENSITIES, WELL_BALANCED_PROJECTION, chang
 import numpy as np
 import scipy as sp
 
+def _owner_has_coeff(owner):
+    """Return True if a parameter owner has scalar coefficients (False for non-operators)."""
+    has_coeff = getattr(owner, 'has_coeff', None)
+    return bool(has_coeff()) if callable(has_coeff) else False
+
+
+def _owner_network_weights(owner):
+    """Return the (name, Function) network weights of a parameter owner ([] for non-operators)."""
+    get_network_weights = getattr(owner, 'get_network_weights', None)
+    return list(get_network_weights()) if callable(get_network_weights) else []
+
+
+def _owner_networks(owner):
+    """Return {weights name: network} of a parameter owner ({} if it does not say).
+
+    An owner can list them with get_networks(); an owner with a single weights Function and a
+    ``network`` attribute (the learned components) is understood without it.
+    """
+    get_networks = getattr(owner, 'get_networks', None)
+    if callable(get_networks):
+        return dict(get_networks())
+    weights = _owner_network_weights(owner)
+    network = getattr(owner, 'network', None)
+    if len(weights) == 1 and network is not None:
+        return {weights[0][0]: network}
+    return {}
+
+
+def _owner_label(owner):
+    """A label for a parameter owner: its parameter-block name, or its class name."""
+    return getattr(owner, 'name', None) or type(owner).__name__
+
+
+def _real_size(weights):
+    """Number of entries of a (vector) Real-space weights Function."""
+    return int(np.prod(weights.ufl_shape, dtype=int))
+
+
 class Dynamics():
     """Abstract base providing function-space and variable bookkeeping for dynamics objects.
 
@@ -163,8 +201,48 @@ class Dynamics():
             return None, {}, {}
 
 
-#THIS IGNORES THAT THERE MIGHT BE PARAMETERS IN DYNAMICS (ex. through the Hamiltonian, etc.)
-#THIS IS AN EASY EXTENSION AS NEEDED...
+    def _collect_parameters(self, owners):
+        """Collect the scalar coefficients and network weights of the parameter owners, in order.
+
+        owners is the ordered list of components that may own trainable parameters (the
+        Hamiltonian first, then for metriplectic models the entropy, then the forcing terms in
+        config order). That order is the order of the coefficient space and of the parameter
+        vector. Components that are not OperatorBase subclasses (some thermodynamic
+        Hamiltonians) own no parameters. Sets parameter_owners, coeffspacelist, coefflist,
+        network_weights and network_weight_names.
+
+        Raises:
+            ValueError: if two owners use the same coefficient name (coefficients are keyed by
+                name in one shared dict).
+        """
+        self.parameter_owners = [owner for owner in owners if owner is not None]
+        self.coeffspacelist = []
+        self.coefflist = []
+        self.network_weights = []
+        self.network_weight_names = []
+        self.networks = []
+        for owner in self.parameter_owners:
+            if _owner_has_coeff(owner):
+                for name, space in owner.get_coeff():
+                    if name in self.coefflist:
+                        raise ValueError("coefficient name " + repr(name) + " of " + _owner_label(owner)
+                                         + " is already used by another component; coefficient names must be unique")
+                    self.coeffspacelist.append(space)
+                    self.coefflist.append(name)
+        for owner in self.parameter_owners:
+            networks = _owner_networks(owner)
+            for name, weights in _owner_network_weights(owner):
+                self.network_weights.append(weights)
+                self.network_weight_names.append(_owner_label(owner) + '.' + name)
+                self.networks.append(networks.get(name))
+        self.weights_size = sum(_real_size(weights) for weights in self.network_weights)
+        # tangent / Hessian directions of the weights, created on first use
+        self._weight_directions = None
+
+    def get_coefficient_owners(self):
+        """Return the parameter owners that own scalar coefficients, in coefficient order."""
+        return [owner for owner in self.parameter_owners if _owner_has_coeff(owner)]
+
     def get_coeff_var(self, varname):
         """Allocate a new coefficient Function and return split sub-functions.
 
@@ -377,62 +455,162 @@ class Dynamics():
         else:
             return None, {}
 
-#THIS IGNORES THAT THERE MIGHT BE PARAMETERS IN DYNAMICS (ex. through the Hamiltonian, etc.)
-#THIS IS AN EASY EXTENSION AS NEEDED..
     def set_coeffs(self, parameters, coeff):
-        """Distribute parameter values to all forcing terms that own coefficients.
+        """Distribute parameter values to every component that owns scalar coefficients.
 
-        Iterates over ``forcing_terms`` and calls ``term.set_coeffs`` for each term
-        that reports ``has_coeff() == True``.
+        Each owner reads its own parameter block, parameters[owner.name] (for example
+        parameters['hyperviscosity'] or parameters['neural_hamiltonian']).
 
         Args:
-            parameters: dict of parameter dicts, keyed by ``term.name``.
+            parameters: dict of parameter dicts, keyed by the owners' names.
             coeff: dict of Firedrake coefficient Functions updated in-place.
         """
         if self.has_coeff:
-            for term in self.forcing_terms:
-                if term.has_coeff():
-                    term.set_coeffs(parameters[term.name], coeff)
+            for owner in self.get_coefficient_owners():
+                name = getattr(owner, 'name', None)
+                if name is None:
+                    raise ValueError(type(owner).__name__ + " owns coefficients but has no name for its parameter block")
+                owner.set_coeffs(parameters[name], coeff)
 
     def get_x_size(self):
         """Return the total number of degrees of freedom in the state space."""
         return self.x_size
 
     def get_coeff_size(self):
-        """Return the total number of degrees of freedom in the coefficient space."""
+        """Return the total number of degrees of freedom in the (scalar) coefficient space."""
         return self.coeff_size
 
     def get_coeff_bounds(self):
-        """Return concatenated lower and upper bounds for all optimizable coefficients.
+        """Return concatenated lower and upper bounds for all scalar coefficients.
 
-        Collects bounds from every forcing term that reports ``has_coeff() == True``
-        and stacks them into a pair of numpy arrays.
+        Collects bounds from every owner of scalar coefficients, in coefficient order.
 
         Returns:
-            A tuple ``(lbs, ubs)`` of 1-D numpy arrays.
+            A tuple ``(lbs, ubs)`` of 1-D numpy arrays (empty without coefficients).
         """
         lbs = []
         ubs = []
-        for term in self.forcing_terms:
-            if term.has_coeff():
-                lb, ub = term.get_coeff_bounds()
-                lbs.append(lb)
-                ubs.append(ub)
+        for owner in self.get_coefficient_owners():
+            lb, ub = owner.get_coeff_bounds()
+            lbs.append(np.ravel(lb))
+            ubs.append(np.ravel(ub))
+        if not lbs:
+            return np.zeros(0), np.zeros(0)
         return np.hstack(lbs), np.hstack(ubs)
 
     def get_coeff_scaling_factors(self):
-        """Return concatenated scaling factors for all optimizable coefficients.
+        """Return concatenated scaling factors for all scalar coefficients.
 
         Returns:
-            A 1-D numpy array of scaling factors, one per coefficient degree of
-            freedom, collected from all forcing terms that have coefficients.
+            A 1-D numpy array of scaling factors, one per coefficient degree of freedom,
+            collected from all owners of scalar coefficients (empty without coefficients).
         """
-        scales = []
-        for term in self.forcing_terms:
-            if term.has_coeff():
-                scale = term.get_coeff_scaling_factors()
-                scales.append(scale)
-        return np.hstack(scales)
+        scales = [np.ravel(owner.get_coeff_scaling_factors()) for owner in self.get_coefficient_owners()]
+        return np.hstack(scales) if scales else np.zeros(0)
+
+    # --- network weights and the parameter vector -----------------------------------------
+    #
+    # The optimizer's parameter vector is [scalar coefficients, network weights]: the global
+    # values of the coefficient Function (numpy_helpers.create_global_numpy_arr_from_mixed_function;
+    # on Firedrake main each coefficient lives on one rank) followed by every weights Function in
+    # parameter-owner order. The whole vector is the same on every rank. Scalar coefficients get UFL gradients; the weights
+    # get JAX vector-Jacobian products (plans/jax-nn-plan.md section 3).
+
+    def has_network_weights(self):
+        """Return True if any component trains network weights."""
+        return bool(self.network_weights)
+
+    def has_parameters(self):
+        """Return True if there are scalar coefficients or network weights to optimize."""
+        return self.has_coeff or self.has_network_weights()
+
+    def get_network_weights(self):
+        """Return the network weights Functions (vector Real spaces), in parameter order."""
+        return list(self.network_weights)
+
+    def get_network_weight_names(self):
+        """Return '<owner>.<name>' labels of the network weights, in parameter order."""
+        return list(self.network_weight_names)
+
+    def get_networks(self):
+        """Return the network of each weights Function (None if unknown), in parameter order.
+
+        Aligned with get_network_weights(); a network's unravel maps its flat weights to layer
+        arrays (TODO-optimization-backends.md section 7.6).
+        """
+        return list(self.networks)
+
+    def get_weights_size(self):
+        """Return the total number of network weights."""
+        return self.weights_size
+
+    def get_numpy_weights(self):
+        """Return all network weights as one 1-D numpy array (the same on every rank)."""
+        if not self.network_weights:
+            return np.zeros(0)
+        from .ml.weights import get_weights
+        return np.hstack([get_weights(weights) for weights in self.network_weights])
+
+    def set_numpy_weights(self, values):
+        """Set all network weights from one 1-D numpy array (layout of get_numpy_weights)."""
+        values = np.asarray(values, dtype=float).reshape(-1)
+        if values.size != self.weights_size:
+            raise ValueError("got " + str(values.size) + " weight values, the model has " + str(self.weights_size))
+        if not self.network_weights:
+            return
+        from .ml.weights import set_weights
+        offset = 0
+        for weights in self.network_weights:
+            size = _real_size(weights)
+            set_weights(weights, values[offset:offset + size])
+            offset += size
+
+    def get_network_weight_directions(self):
+        """Return one direction Function per network weights Function (created on first use).
+
+        The directions live in the weights' vector Real spaces and are shared by every time
+        integrator, like the weights. They hold the weight part of a tangent / Hessian-vector
+        product direction (TimeStepper.set_numpy_parameters_direction).
+        """
+        if self._weight_directions is None:
+            from firedrake import Function
+            self._weight_directions = [Function(weights.function_space(), name=weights.name() + '_direction')
+                                       for weights in self.network_weights]
+        return list(self._weight_directions)
+
+    def set_numpy_weight_directions(self, values):
+        """Set the weight directions from one 1-D array (layout of get_numpy_weights); None zeroes them."""
+        if not self.network_weights:
+            return
+        directions = self.get_network_weight_directions()
+        if values is None:
+            for direction in directions:
+                direction.assign(0)
+            return
+        values = np.asarray(values, dtype=float).reshape(-1)
+        if values.size != self.weights_size:
+            raise ValueError("got " + str(values.size) + " weight direction values, the model has " + str(self.weights_size))
+        from .ml.weights import set_weights
+        offset = 0
+        for direction in directions:
+            size = _real_size(direction)
+            set_weights(direction, values[offset:offset + size])
+            offset += size
+
+    def get_parameter_size(self):
+        """Return the length of the parameter vector: scalar coefficients plus network weights."""
+        return self.coeff_size + self.weights_size
+
+    def get_parameter_bounds(self):
+        """Return (lb, ub) for the parameter vector; network weights are unbounded."""
+        lb, ub = self.get_coeff_bounds()
+        return (np.concatenate([lb, np.full(self.weights_size, -np.inf)]),
+                np.concatenate([ub, np.full(self.weights_size, np.inf)]))
+
+    def get_parameter_scaling_factors(self):
+        """Return scaling factors for the parameter vector; network weights use 1."""
+        return np.concatenate([self.get_coeff_scaling_factors(), np.ones(self.weights_size)])
+
 #FIGURE OUT SOMETHING BETTER HERE...
     def get_ic_bounds(self):
         """Return initial-condition bounds for PDE-constrained optimization.
@@ -592,14 +770,8 @@ class AdvDensCF_H1_Dynamics(Dynamics):
             raise ValueError("spatial-discretization.use_split_form needs an entry (true or false) for "
                              "every CG density of advdens-cf-h1; missing: " + str(missing))
 
-        self.coeffspacelist = []
-        self.coefflist = []
-        for term in self.forcing_terms:
-            if term.has_coeff():
-                term_coeffs = term.get_coeff()
-                for name,space in term_coeffs:
-                    self.coeffspacelist.append(space)
-                    self.coefflist.append(name)
+        # trainable parameters: Hamiltonian first, then the forcing terms in config order
+        self._collect_parameters([self.hamiltonian] + list(self.forcing_terms))
 
         self.xspacelist = []
         self.xvarlist = []
@@ -865,16 +1037,10 @@ class MetriplecticDynamics(Dynamics):
         self.forcing_terms = forcing_terms
         self.well_balanced_init = well_balanced_init_enabled(parameters, default=True)
 
-        self.coeffspacelist = []
-        self.coefflist = []
+        # trainable parameters: Hamiltonian, entropy, then the forcing terms in config order
 #THIS ASSUMES NO COEFFS IN BRACKETS!
 #THIS SHOULD BE FIXED AT SOME POINT
-        for term in self.forcing_terms:
-            if term.has_coeff():
-                term_coeffs = term.get_coeff()
-                for name,space in term_coeffs:
-                    self.coeffspacelist.append(space)
-                    self.coefflist.append(name)
+        self._collect_parameters([self.hamiltonian, self.entropy] + list(self.forcing_terms))
 
         self.xspacelist = []
         self.xvarlist = []

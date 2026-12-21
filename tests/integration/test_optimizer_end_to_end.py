@@ -22,7 +22,7 @@ import pytest
 
 pytest.importorskip("firedrake")
 
-from dimswe.optimize import ParametricInitialCondition  # noqa: E402
+from dimswe.optimize_common import ParametricInitialCondition  # noqa: E402
 
 from tests.gradient_helpers import setup_problem  # noqa: E402
 from workflows.common import dump_yaml, read_csv, to_builtin  # noqa: E402

@@ -20,6 +20,13 @@ updated coefficients and does not accumulate into the old tensor. A candidate th
 raises is dropped for the next one. The decision is made collectively over the mesh
 communicator, so all ranks always use the same strategy.
 
+A form with learned (JAX) pointwise operators would go through Firedrake's external-operator
+assembly on every call, which redoes symbolic work each time. PersistentAssembler instead
+replaces the operators once by value Functions (dimswe.ml.pointwise_operator.FormOperatorValues)
+and refreshes those before every assembly, so the form is assembled like an analytic one. Only
+such forms import dimswe.ml; any other form, or a form with other external operators, is
+assembled as it is.
+
 The second half of the module removes the per-solver setup of the explicit RK stage solves
 (first-call setup): AffineSolver
 solves an affine residual with one assembly and a MassSolver whose factorization is shared by
@@ -109,6 +116,30 @@ def _mpi_lor():
     return MPI.LOR
 
 
+def replace_learned_operators(form):
+    """Return (form, operator values) with any learned pointwise operators replaced (see the module doc).
+
+    The operator values (a FormOperatorValues) must be refreshed before every assembly of the
+    returned form; it is None, and the form returned unchanged, if there is nothing to replace
+    (no external operators, an Interpolate or other non-Form, or operators that are not DIMSWE's
+    pointwise operators).
+    """
+    import ufl
+    from ufl.algorithms.analysis import extract_type
+    from ufl.core.external_operator import ExternalOperator
+
+    if not isinstance(form, ufl.form.Form) or not extract_type(form, ExternalOperator):
+        return form, None
+    try:
+        from .ml.pointwise_operator import FormOperatorValues
+    except Exception:
+        # dimswe.ml unavailable (no JAX, or Firedrake/UFL without the needed features): these are
+        # not DIMSWE's operators
+        return form, None
+    values = FormOperatorValues.from_form(form)
+    return (form, None) if values is None else (values.form, values)
+
+
 class PersistentAssembler():
     """Assemble one fixed form repeatedly into a reused output tensor (see the module doc).
 
@@ -119,7 +150,8 @@ class PersistentAssembler():
     """
 
     def __init__(self, form, validate_calls=2, backend=None):
-        self.form = form
+        """Store the form (learned operators replaced, see replace_learned_operators); nothing is assembled yet."""
+        self.form, self._operator_values = replace_learned_operators(form)
         self.validate_calls = validate_calls
         self.backend = FiredrakeAssemblyBackend() if backend is None else backend
         self.tensor = None
@@ -130,6 +162,11 @@ class PersistentAssembler():
         self._candidates = []
         self._run = None
         self._validated = 0
+
+    def _refresh_operators(self):
+        """Bring the value Functions of replaced learned operators up to date (collective; no-op without)."""
+        if self._operator_values is not None:
+            self._operator_values.refresh()
 
     def _next_candidate(self):
         """Switch to the next candidate whose factory works; fall back to plain assemble at the end."""
@@ -162,6 +199,7 @@ class PersistentAssembler():
         if self.tensor is None or self._run is None or self._validated < self.validate_calls:
             return None
         self.calls += 1
+        self._refresh_operators()
         self.backend.zero(self.tensor)
         self._run()
         return self.tensor
@@ -169,6 +207,7 @@ class PersistentAssembler():
     def assemble_flat(self):
         """Assemble the form at the current coefficient values and return a flattened copy."""
         self.calls += 1
+        self._refresh_operators()
         if self.tensor is None:
             # first call: the reference assembly also allocates the reusable tensor
             self.tensor = self.backend.assemble(self.form)

@@ -31,7 +31,8 @@ for arg in "$@"; do
   fi
 done
 
-source ~/venv-firedrake/bin/activate
+# DIMSWE_VENV selects another environment, e.g. DIMSWE_VENV=~/venv-firedrake-main for learned components
+source "${DIMSWE_VENV:-$HOME/venv-firedrake}/bin/activate"
 
 if [ "$FLAMEGRAPH" = "0" ]; then
   mpiexec -n "$MPI_RANKS" python -m workflows.profile_hvp "$SPEC" ${ARGS[@]+"${ARGS[@]}"}

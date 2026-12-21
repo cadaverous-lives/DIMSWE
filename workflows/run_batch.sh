@@ -1,4 +1,5 @@
-source ~/venv-firedrake/bin/activate
+# DIMSWE_VENV selects another environment, e.g. DIMSWE_VENV=~/venv-firedrake-main for learned components
+source "${DIMSWE_VENV:-$HOME/venv-firedrake}/bin/activate"
 
 if [ "$#" -lt 1 ]; then
   echo "Usage: bash workflows/run_batch.sh <mpi-ranks> [run_batch.py args...]"
