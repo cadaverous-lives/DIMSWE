@@ -2,7 +2,7 @@
 
 Twin experiment: the truth is the model with its analytical moist physics, run from the cfg's
 initial condition after ``--spinup`` steps; the data are nodal values of ``--obs-fields`` every
-``--obs-every`` steps with relative noise ``--noise``. The learned model replaces the moist
+``--obs-every`` steps with noise ``--noise`` times each field's climatological RMS. The learned model replaces the moist
 child by a closure of setup ``A``, ``B`` or ``C`` (``dimswe.inversion.backends.closures``).
 
 * ``--method rollout``: k-step rollouts from the background at data times, scored at the
@@ -53,6 +53,10 @@ def make_problem(args):
     case = fb.build_case(params)
     k = fb.moist_constants(case)
     space = fb.FiredrakeSpace(case.model)
+    # supersaturated start (Arjun's rain-active Test 2B: initial Qv = 1.06 × saturation), since
+    # main's initial conditions stop at saturation (initial-conditions.subsaturation ≥ 0)
+    case.x0 = case.x0.copy()
+    case.x0[space.slices["Qv"]] *= args.vapour_loading
     truth = fb.SplitStepper(case, MoistClosure("analytic", k), space=space, cache=0)
     x = case.x0
     for j in range(args.spinup):
@@ -66,14 +70,21 @@ def make_problem(args):
     if args.obs_fields == "all":
         args.obs_fields = ",".join(space.slices)
     idx = fb.field_dofs(space, args.obs_fields.split(","), args.obs_stride)
-    # noise and weights per observed field: σ_f = noise · std_f, ω = (1/σ_f)², σ = 1; cloud and rain
-    # water may still be (nearly) absent in the window, so their scale is at least the rain threshold
+    # noise and weights per observed field: σ_f = noise · scale_f, ω = (1/σ_f)², σ = 1, with scale_f
+    # the field's climatological magnitude (mass-weighted RMS over the window; --noise-scale std: its
+    # spread). A field absent from the window (rain before onset) gets the scale of the rain
+    # threshold times the mean depth, so that its weight stays finite
+    m = space.mass_diag()
     sig = np.empty(idx.size)
     for f in args.obs_fields.split(","):
         s = space.slices[f]
         sel = (idx >= s.start) & (idx < s.stop)
-        floor = k.qprecip if f in ("Qc", "Qr") else 1e-30
-        sig[sel] = args.noise * max(traj[:, s].std(), floor)
+        if args.noise_scale == "rms":
+            scale = np.sqrt(np.mean(traj[:, s] ** 2 @ m[s]) / m[s].sum())
+        else:
+            scale = traj[:, s].std()
+        floor = k.qprecip * np.abs(traj[:, space.slices["h"]]).mean() if f in ("Qc", "Qr") else 1e-30
+        sig[sel] = args.noise * max(scale, floor)
     noise = sig * rng.standard_normal((args.nsteps + 1, idx.size))
     obs = fb.NodalObservations.from_trajectory(traj, idx, args.obs_every, noise, sigma=1.0)
     obs.w = 1.0 / sig**2
@@ -379,12 +390,16 @@ def parse_args(argv=None):
     p.add_argument("--nx", type=int, default=None)
     p.add_argument("--dt", type=float, default=None)
     p.add_argument("--spinup", type=int, default=0)
+    p.add_argument("--vapour-loading", type=float, default=1.0,
+                   help="factor on the initial Qv (1.06: the supersaturated start of the rain-active case)")
     p.add_argument("--nsteps", type=int, default=40)
     p.add_argument("--train", type=float, default=0.5)
     p.add_argument("--obs-fields", default="h,Qv", help="comma-separated fields, or 'all'")
     p.add_argument("--obs-stride", type=int, default=2)
     p.add_argument("--obs-every", type=int, default=2)
-    p.add_argument("--noise", type=float, default=0.01)
+    p.add_argument("--noise", type=float, default=0.01, help="noise relative to each field's scale")
+    p.add_argument("--noise-scale", choices=["rms", "std"], default="rms",
+                   help="field scale of the noise: climatological RMS (default) or spread")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--hidden", type=int, nargs="+", default=[32, 32])
     p.add_argument("--activation", default="tanh", choices=["tanh", "silu"])

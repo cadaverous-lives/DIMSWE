@@ -26,6 +26,11 @@ Branch `claude/project-thread-pxz52v` (off `main`).
   current iterate: 5 iterations land 2 % (state) / 4 % (field) from the reference with the same
   state error (8.851e-5 vs 8.850e-5) at a fifth of the CG work; 2 iterations land 9 % / 24 % away
   (state error 9.1e-5).
+* Study setup (`workflows/fieldinv_study.sh`): full observations with noise relative to each
+  field's climatological RMS (`--noise-scale rms`), on the rain-active double vortex of Arjun's
+  Test 2B (`workflows/examples/fieldinv_rain_active.cfg`, supersaturated start through
+  `--vapour-loading`, since main's initial conditions stop at saturation). 12×12, 40 steps,
+  loading 1.07: rain from step 5, above 1 % of its peak in 29 of 40 steps.
 * Not yet: `lsr_estep` (GN preconditioner) and joint GN–Krylov; MPI; band-limited field
   projection (NOTE_LSR_FILTER.md Sec. 9); the pyhommexx backend.
 
