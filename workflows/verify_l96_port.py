@@ -153,6 +153,31 @@ def sweep_current_background(psi, obs, v, c, opts):
                               b * opts.block, opts.block, obs.n, psi.h, opts.tol, opts.maxiter)
 
 
+def lbfgs_julia_first_step(fg, x0, **kwargs):
+    """The port's L-BFGS with Julia's first step, to isolate that one difference.
+
+    ``lbfgs!`` scales the first step to ``1e-3 ‖x‖``, the port to ``1e-3 max(‖x‖, 1)``: 100 times
+    longer from ``THETA0``. L-BFGS is otherwise invariant to a uniform scaling of ``x``, so running
+    the port in ``z = x / s`` with ``‖z₀‖ > 1`` gives Julia's iteration.
+    """
+    s = 1e-3 * np.linalg.norm(x0)
+
+    def scaled(z):
+        f, g = fg(s * z)
+        return f, s * g
+
+    res = lbfgs(scaled, x0 / s, **kwargs)
+    res.x = s * res.x
+    return res
+
+
+def julia_loss_scale(ref, pattern):
+    """The port's rollout normalisation over Julia's: ``fit_rollout_lbfgs!`` takes the mean ``‖y‖²`` at the
+    data times over all sites, unobserved ones included, the port over the observed sites only."""
+    y, w = ref[f"{pattern}_obs"], ref[f"{pattern}_obs_w"].any(axis=1)
+    return objectives.observation_norm(ref.observations(pattern)) / float(np.mean(np.sum(y[w] ** 2, axis=1)))
+
+
 def cubic_features(x):
     """``[1, x, x², x³]`` per entry of ``x``."""
     x = x.ravel()
@@ -284,11 +309,12 @@ def checks(ref):
     return out
 
 
-def rollout(ref, pattern, k):
+def rollout(ref, pattern, k, julia_first_step):
     """README step 6 (and its scores)."""
     loss, train, val = rollout_problem(ref, pattern, k)
     start = time.perf_counter()
-    res = lbfgs(lambda th: loss(th, train, True), THETA0, maxit=300, gtol=1e-7)
+    minimise = lbfgs_julia_first_step if julia_first_step else lbfgs
+    res = minimise(lambda th: loss(th, train, True), THETA0, maxit=300, gtol=1e-7)
     out = {"train": loss(res.x, train, False)[0], "val": loss(res.x, val, False)[0], "its": res.trace[-1][0],
            "evals": res.trace[-1][3], "message": res.message, "seconds": time.perf_counter() - start,
            "gnorm_ratio": res.trace[-1][2] / res.trace[0][2],
@@ -354,7 +380,9 @@ def parse_log(ref):
 
 
 def table(ref, outdir):
-    """Print port, reference and relative difference for every quantity of ``reference.log``."""
+    """Print port, reference and relative difference for every quantity of ``reference.log``.
+
+    The rollout losses are multiplied by :func:`julia_loss_scale` (1 for ``full``)."""
     log = parse_log(ref)
     load = lambda name: json.loads((outdir / f"{name}.json").read_text())
     chk = load("checks")
@@ -372,37 +400,43 @@ def table(ref, outdir):
     print("| quantity | port | reference | rel. diff |\n|---|---|---|---|")
     for pattern, ks in ROLLOUT_KS.items():
         r = log[pattern]
+        scale = julia_loss_scale(ref, pattern)
         line(f"{pattern} background state", chk[pattern]["background_state"], r["background_state"])
         rows(f"{pattern} oracle", chk[pattern]["oracle"], r["oracle"])
         for k in ks:
-            rows(f"{pattern} k={k}", load(f"rollout_{pattern}_{k}"), r[f"k{k}"])
-        e = load(f"em0_{pattern}")
-        for i, s in enumerate((1, 10, 50)):
-            line(f"{pattern} EM0 defect, sweep {s}", e["trace"][s - 1][1], r["sweeps"]["defect"][i])
-            line(f"{pattern} EM0 w_rel, sweep {s}", e["trace"][s - 1][0], r["sweeps"]["w"][i])
-        rows(f"{pattern} EM0", e, r["em0"])
+            for suffix, label in (("", ""), ("_julia_first_step", " [Julia's first step]")):
+                fit = load(f"rollout_{pattern}_{k}{suffix}")
+                fit |= {key: fit[key] * scale for key in ("train", "val")}
+                rows(f"{pattern} k={k}{label}", fit, r[f"k{k}"])
+        for suffix, label in (("", ""), ("_current_background", " [Julia's ν² centring]")):
+            e = load(f"em0_{pattern}{suffix}")
+            for i, s in enumerate((1, 10, 50)):
+                line(f"{pattern} EM0{label} defect, sweep {s}", e["trace"][s - 1][1], r["sweeps"]["defect"][i])
+                line(f"{pattern} EM0{label} w_rel, sweep {s}", e["trace"][s - 1][0], r["sweeps"]["w"][i])
+            rows(f"{pattern} EM0{label}", e, r["em0"])
+            for key in ("v_vs_julia", "c_vs_julia"):
+                print(f"| {pattern} EM0{label} {key} (relative error of the array) | | | {e[key]:.1e} |")
 
 
 def stage_commands():
-    """The arguments of every stage, longest first: the two EM0 runs with the port's sweep and with
-    ``--current-background`` (which isolates the one known difference), the rollouts, the checks."""
-    return ([["em0", p, *flag] for flag in ([], ["--current-background"]) for p in ("full", "half4")]
-            + [["rollout", p, str(k)] for p, k in sorted(((p, k) for p, ks in ROLLOUT_KS.items() for k in ks),
-                                                         key=lambda pk: (-pk[1], pk[0] == "full"))]
-            + [["checks"]])
+    """The arguments of every stage, longest first: EM0, the rollouts, the checks; then the same with the
+    diagnostic flags that each isolate one known difference between the codes."""
+    em0s = [["em0", p] for p in ROLLOUT_KS]
+    rollouts = [["rollout", p, str(k)] for k in (256, 64, 16, 4, 1) for p in ROLLOUT_KS if k in ROLLOUT_KS[p]]
+    return (em0s + [[*cmd, "--current-background"] for cmd in em0s] + rollouts + [["checks"]]
+            + [[*cmd, "--julia-first-step"] for cmd in rollouts])
 
 
-def stage_name(stage, pattern, k, current_background):
-    """The stage's output file, without its suffix."""
-    parts = [stage, *(str(x) for x in (pattern, k) if x is not None)]
-    return "_".join(parts) + ("_current_background" if current_background else "")
+def stage_name(cmd):
+    """The output file of a stage's arguments, without its suffix."""
+    return "_".join(part.strip("-").replace("-", "_") for part in cmd)
 
 
 def run_all(ref, outdir, jobs, tol):
     """Every stage in its own process, ``jobs`` at a time; finished stages are kept, so a rerun resumes.
     Bundles the outputs in ``results.json``."""
     def run(cmd):
-        name = "_".join(c.strip("-").replace("-", "_") for c in cmd)
+        name = stage_name(cmd)
         if (outdir / f"{name}.json").exists():
             return name, 0.0
         start = time.perf_counter()
@@ -431,6 +465,8 @@ def main():
     ap.add_argument("--tol", type=float, default=1e-13, help="block CG tolerance (the reference solves densely)")
     ap.add_argument("--current-background", action="store_true",
                     help="em0: centre the ν² term as lsr_field! does (diagnostic; not the port's sweep)")
+    ap.add_argument("--julia-first-step", action="store_true",
+                    help="rollout: scale the first L-BFGS step as lbfgs! does (diagnostic; not the port's step)")
     args = ap.parse_args()
     ref = Reference(args.ref)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -439,13 +475,16 @@ def main():
     if args.stage in ("all", "table"):
         table(ref, args.out)
         return
+    cmd = [args.stage]
     if args.stage == "checks":
         res = checks(ref)
     elif args.stage == "rollout":
-        res = rollout(ref, args.pattern, args.k)
+        res = rollout(ref, args.pattern, args.k, args.julia_first_step)
+        cmd += [args.pattern, str(args.k)] + ["julia-first-step"] * args.julia_first_step
     else:
         res = em0(ref, args.pattern, args.tol, args.current_background)
-    name = stage_name(args.stage, args.pattern, args.k, args.current_background)
+        cmd += [args.pattern] + ["current-background"] * args.current_background
+    name = stage_name(cmd)
     (args.out / f"{name}.json").write_text(json.dumps(res, indent=1))
 
 
