@@ -31,7 +31,11 @@
 #   OBS_FIELDS=all OBS_STRIDE=1 OBS_EVERY=1
 #   SWEEPS=10 CAPS="2 3 5 10 20 500" CAP=5 REFERENCE=2 REFERENCE_MAXITER=2000
 #   SETUPS="A B C" SEEDS="0 1 2" KS="1 4" MAXIT=200
-#   JOBS=32 FORCE=0 VENV=$DIMSWE_VENV or ~/venv-firedrake (activated when present) PYTHON=python
+#   JOBS=32 FORCE=0 VENV=$DIMSWE_VENV or ~/venv-firedrake (activated when present) PYTHON=python3
+#
+# Before any run the script checks that $PYTHON is Python 3 and imports firedrake and the
+# inversion backend, and stops with a message otherwise (an already active environment, e.g. a
+# conda or module-loaded Firedrake, also works: set VENV to a path that does not exist).
 #
 # Arjun's full Test 2B case (64×64, 160 steps, rain onset near step 51):
 #   NX=64 VAPOUR=1.06 NSTEPS=160 LSR_SPINUP=60 bash workflows/fieldinv_study.sh all runs/fieldinv-64
@@ -45,14 +49,38 @@ root=${2:-runs/fieldinv}
 : "${OBS_FIELDS:=all}" "${OBS_STRIDE:=1}" "${OBS_EVERY:=1}"
 : "${SWEEPS:=10}" "${CAPS:=2 3 5 10 20 500}" "${CAP:=5}" "${REFERENCE:=2}" "${REFERENCE_MAXITER:=2000}"
 : "${SETUPS:=A B C}" "${SEEDS:=0 1 2}" "${KS:=1 4}" "${MAXIT:=200}"
-: "${JOBS:=32}" "${FORCE:=0}" "${VENV:=${DIMSWE_VENV:-$HOME/venv-firedrake}}" "${PYTHON:=python}"
+: "${JOBS:=32}" "${FORCE:=0}" "${VENV:=${DIMSWE_VENV:-$HOME/venv-firedrake}}" "${PYTHON:=python3}"
 
 # one thread per run: the runs are many small serial processes, and threaded BLAS/OpenMP in each
 # would oversubscribe the cores
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 
-if [ -f "$VENV/bin/activate" ]; then source "$VENV/bin/activate"; fi
+if [ -f "$VENV/bin/activate" ]; then
+  source "$VENV/bin/activate"
+else
+  echo "note: no environment at $VENV/bin/activate; using $PYTHON as found on PATH ($(command -v "$PYTHON" || echo none))"
+fi
 cd "$(dirname "$0")/.."
+
+# stop early, with the reason, if the interpreter cannot run the study (a Python 2 'python', or a
+# Python 3 without Firedrake: the runs would otherwise fail one by one in their logs)
+if ! "$PYTHON" - <<'PYCHECK'
+import sys
+if sys.version_info < (3, 9):
+    sys.exit("fieldinv_study.sh: %s is Python %d.%d; the study needs Python 3 with Firedrake. Activate the "
+             "Firedrake environment, or set VENV (or DIMSWE_VENV) to it, or PYTHON to its python3."
+             % (sys.executable, sys.version_info[0], sys.version_info[1]))
+try:
+    import firedrake  # noqa: F401
+    import dimswe.inversion.backends.firedrake  # noqa: F401
+except Exception as exc:
+    sys.exit("fieldinv_study.sh: %s cannot import Firedrake and the inversion backend (%s: %s). Activate the "
+             "Firedrake environment, or set VENV (or DIMSWE_VENV) to it." % (sys.executable, type(exc).__name__, exc))
+print("using %s (Python %s, Firedrake found)" % (sys.executable, sys.version.split()[0]))
+PYCHECK
+then
+  exit 1
+fi
 
 common=(--cfg "$CFG" --vapour-loading "$VAPOUR" --noise "$NOISE"
         --obs-fields "$OBS_FIELDS" --obs-stride "$OBS_STRIDE" --obs-every "$OBS_EVERY")

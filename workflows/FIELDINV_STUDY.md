@@ -22,11 +22,26 @@ raising `JOBS`; one 12×12 run is expected to need about 1-2 GB.
 ```bash
 git clone https://github.com/cadaverous-lives/DIMSWE.git && cd DIMSWE
 git checkout claude/project-thread-pxz52v
-source ~/venv-firedrake/bin/activate     # or set VENV=... / PYTHON=...
+source ~/venv-firedrake/bin/activate     # or DIMSWE_VENV=... / PYTHON=...
 python -m pytest -q tests/unit/test_inversion_core.py      # numpy only, seconds
 ```
 
-The script activates `$VENV/bin/activate` (default `~/venv-firedrake`) when it exists.
+The script runs `PYTHON` (default `python3`) after activating `$VENV/bin/activate`, where `VENV`
+defaults to `$DIMSWE_VENV` and then `~/venv-firedrake`. If that file does not exist it says so and
+uses whatever `python3` is on `PATH`, which is right when the Firedrake environment is already
+active (a conda environment or a loaded module) and wrong otherwise. Before any run it checks
+that the interpreter is Python 3 and imports `firedrake` and `dimswe.inversion.backends.firedrake`,
+and stops with the reason if not. On a server whose plain `python` is Python 2, an error like
+`SyntaxError: Non-ASCII character '\xce'` means the Firedrake environment was not active; point
+the script at it:
+
+```bash
+DIMSWE_VENV=/path/to/venv-firedrake bash workflows/fieldinv_study.sh all runs/fieldinv
+# or, with the environment already active:
+source /path/to/venv-firedrake/bin/activate && bash workflows/fieldinv_study.sh all runs/fieldinv
+```
+
+The first lines of `runs/fieldinv.log` name the environment and interpreter in use.
 
 ## Launch
 
