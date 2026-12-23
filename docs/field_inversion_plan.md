@@ -22,7 +22,7 @@ Branch `claude/project-thread-pxz52v` (off `main`).
   alternating projections). For nonlinear dynamics it lands elsewhere on the manifold.
   On the 6×6 grid (`tests/mtswe-h1-moist.cfg`, 20 steps of spin-up, 2 steps, every value
   observed, noise 1 % of each field's spread, `--noise-scale std`), with the paper-centred sweep
-  (`projection_sweep`): exact block solves end 1.1e-6 (state) / 4.6e-7 (field) from the
+  (`lsr_field_sweep`): exact block solves end 1.1e-6 (state) / 4.6e-7 (field) from the
   reference, relative to its move from the background and to its field (the curvature gap); the
   relative defect falls ~10× per sweep; the state error drops from 1.37e-4 (data) to 1.135e-4.
   Capping the inner CG (`--cg-maxiter`) moves the limit, since each sweep is centred on the
@@ -158,14 +158,15 @@ class Observations(Protocol):            # per point j, linear
 ## Algorithms (`core/`)
 
 * `lsr.block_shoot(...)`: port of `_field_block_shoot` (primal shooting CG on
-  `ζ = (δv_a, q_a..q_{e−1})`), with `G_j = H_jᵀω_jH_j/σ² + ν² w_b M` and the field prior
+  `ζ = (δv_a, q_a..q_{e−1})`), with `G_j` any diagonal state precision and the field prior
   `w_N² h M`. Diagonal preconditioner from `gram_diag`, `mass_diag`, `linear_diag`.
-* `lsr.projection_sweep(...)`: red-black (or red-black-red) sweep over blocks, the
+* `lsr.lsr_field_sweep(...)`: red-black (or red-black-red) sweep over blocks, the
   projection-LSR E-step, in the form of the LSR paper's Alg. 4.2: each block is centred on the
   states and fields it starts from (black sees red's update of the shared points) and no
-  multipliers are passed. LSRMGinT's `lsr_field!` as called by `em_l96_lib.estep` centres both
-  colours on the sweep's start and passes red's multipliers: the same sweep for linear dynamics and
-  `ν = 0`, different at second order otherwise (on the 6×6 check above their limits agree to 5e-6 of the move).
+  multipliers are passed. The state metric is `G_j = w_b M (1 + (W_s − 1) mask_j)` (or its Wiener
+  form), without a background term: the same sweep as LSRMGinT's `lsr_field!`.
+* `lsr.field_bgs_sweep(...)`: block Gauss–Seidel on a fixed problem (fixed centres, multipliers
+  carried between blocks), LSRMGinT's `field_bgs!`.
 * `lsr.lsr_estep(...)`: the GN-system preconditioner of `joint_lib.lsr_estep`, for the
   later GN–Krylov port (same block operators, linear right-hand side).
 * `objectives.rollout_loss(theta, windows, k)`: value + gradient by one forward and one
@@ -200,4 +201,4 @@ class Observations(Protocol):            # per point j, linear
 2. Background for E-step 0 [Φ_{θ0} = analytical-physics-free (dry + transport) rollout
    from the first observation, observed values remapped in].
 3. θ0 for EM0 [closure off, i.e. moist child = identity].
-4. `w_N`, `ν`, block length [Wiener prior above; block = data interval].
+4. `w_N`, block length [Wiener prior above; block = data interval].

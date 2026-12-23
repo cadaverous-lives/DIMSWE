@@ -207,7 +207,7 @@ def em0_prior(args, prob):
         kappa = float(args.widen)
     sig_c = kappa * sig_c
     diag["widen"] = kappa
-    prior = wiener_prior(prob["psi"], prob["obs"], sigma_obs=sig_obs, sigma_bg=sig_bg, sigma_c=sig_c, nu=args.nu)
+    prior = wiener_prior(prob["psi"], prob["obs"], sigma_obs=sig_obs, sigma_bg=sig_bg, sigma_c=sig_c)
     # widen along ω only: narrow λ back with W_c(M + κ_λ (hΛ)ᵀM(hΛ)), κ_λ = (κ² − 1)/z_W² keeping
     # the λ half-power at its Wiener value z_W = h σ_c/σ_obs (before widening)
     if args.narrow_lambda and kappa > 1.0 and omegas:
@@ -230,7 +230,7 @@ def em0_prior(args, prob):
 
 
 def estep_options(args):
-    return ProjectionOptions(w=args.w, ws=args.ws, nu=args.nu, sweeps=args.sweeps, block=args.block,
+    return ProjectionOptions(w=args.w, ws=args.ws, sweeps=args.sweeps, block=args.block,
                              order=args.order, tol=args.cgtol, maxiter=args.cg_maxiter)
 
 
@@ -447,7 +447,7 @@ def parse_args(argv=None):
     p.add_argument("--every", type=int, default=10)
     p.add_argument("--prior", choices=["wiener", "scalar"], default="wiener",
                    help="E-step metric: Wiener weights from the noise floor and data (NOTE_LSR_FILTER.md), "
-                        "or the L96 study's scalar w/ws/nu")
+                        "or the L96 study's scalar w/ws")
     p.add_argument("--widen", default="nyquist",
                    help="Wiener prior: factor κ on σ_c (the filter's half-power radius), or 'nyquist' to widen "
                         "the observed fields' half-power frequency to π/K")
@@ -457,7 +457,6 @@ def parse_args(argv=None):
     p.add_argument("--field-fields", default="S,Qv,Qc,Qr", help="fields the correction field may act on")
     p.add_argument("--w", type=float, default=3.0)
     p.add_argument("--ws", type=float, default=10.0)
-    p.add_argument("--nu", type=float, default=0.0)
     p.add_argument("--sweeps", type=int, default=10)
     p.add_argument("--block", type=int, default=0)
     p.add_argument("--order", default="rb", choices=["rb", "rbr"])

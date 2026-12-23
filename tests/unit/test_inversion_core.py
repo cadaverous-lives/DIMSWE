@@ -209,15 +209,15 @@ def test_lsr_sweeps_converge_to_dense_minimiser(rng, block, order):
     v, c = np.zeros((n + 1, N)), np.zeros((n, N))
     lam = None
     for _ in range(500):   # block Gauss–Seidel: slow on the smooth error components for short blocks
-        lam = lsr.lsr_field_sweep(st, v, c, ref=ref, chat=chat, G=G, Wc=Wc, block=block, lam=lam, order=order)
+        lam = lsr.field_bgs_sweep(st, v, c, ref=ref, chat=chat, G=G, Wc=Wc, block=block, lam=lam, order=order)
     np.testing.assert_allclose(v, v_ex, rtol=1e-6, atol=1e-8)
     np.testing.assert_allclose(c, c_ex, rtol=1e-6, atol=1e-8)
 
 
-def test_projection_lsr_converges_to_the_projection_of_the_start(rng):
+def test_lsr_field_converges_to_the_projection_of_the_start(rng):
     """NOTE_LSR_FILTER.md Lemma 1: sweeps centred on the current iterate converge to the
     single projection of (v_b, 0) onto the dynamics in the prior's metric (here the Wiener prior)."""
-    from dimswe.inversion.core.lsr import ProjectionOptions, projection_lsr, wiener_prior
+    from dimswe.inversion.core.lsr import ProjectionOptions, lsr_field, wiener_prior
     N, n, h = 3, 8, 0.1
     A = np.diag([0.9, 1.0, 1.1])
     st = LinearStepper(A, np.ones(N), h)
@@ -226,24 +226,24 @@ def test_projection_lsr_converges_to_the_projection_of_the_start(rng):
     sig_obs, sig_bg, sig_c = np.full(N, 0.1), np.full(N, 0.5), np.full(N, 2.0)
     prior = wiener_prior(st, obs, sigma_obs=sig_obs, sigma_bg=sig_bg, sigma_c=sig_c)
     v, c = vb.copy(), np.zeros((n, N))
-    projection_lsr(st, obs, v, c, ProjectionOptions(sweeps=600, block=2, tol=1e-14), prior=prior)   # exact solves: the limit depends on the CG tolerance
+    lsr_field(st, obs, v, c, ProjectionOptions(sweeps=600, block=2, tol=1e-14), prior=prior)   # exact solves: the limit depends on the CG tolerance
     v_ex, c_ex = _dense_window_solution(st, n, prior.G, vb, np.zeros((n, N)), prior.Wc[0])
     np.testing.assert_allclose(v, v_ex, rtol=1e-6, atol=1e-8)
     np.testing.assert_allclose(c, c_ex, rtol=1e-6, atol=1e-8)
 
 
 @pytest.mark.parametrize("block", [1, 4])
-def test_projection_sweep_is_red_then_black_projection(rng, block):
+def test_lsr_field_sweep_is_red_then_black_projection(rng, block):
     """Nonlinear dynamics (LSR paper Alg. 4.2): each colour is the projection of the states and fields
     it starts from onto the block dynamics linearised there, so black sees red's update of the shared points."""
-    from dimswe.inversion.core.lsr import block_colours, projection_lsr, scalar_prior
+    from dimswe.inversion.core.lsr import block_colours, lsr_field, scalar_prior
     N, n = 8, 16
     st = l96.L96Stepper(N=N, h=0.05)
     traj = l96.truth_trajectory(st, _attractor_state(st, rng), n)
     obs = l96.sparse_observations(traj, every=block, site_stride=2, sigma=0.1, rng=rng)
     v = traj + 0.5 * rng.standard_normal(traj.shape)
     c = 0.1 * rng.standard_normal((n, N))
-    opts = ProjectionOptions(w=3.0, ws=10.0, nu=0.1, sweeps=1, block=block, tol=1e-14)
+    opts = ProjectionOptions(w=3.0, ws=10.0, sweeps=1, block=block, tol=1e-14)
     prior = scalar_prior(st, obs, opts)
     v_ex, c_ex = v.copy(), c.copy()
     for colour in block_colours(n, block):
@@ -261,7 +261,7 @@ def test_projection_sweep_is_red_then_black_projection(rng, block):
         z = CW.T @ np.linalg.solve(CW @ C.T, d.ravel())
         v_ex += z[:(n + 1) * N].reshape(n + 1, N)
         c_ex += z[(n + 1) * N:].reshape(n, N)
-    projection_lsr(st, obs, v, c, opts)
+    lsr_field(st, obs, v, c, opts)
     np.testing.assert_allclose(v, v_ex, rtol=1e-9, atol=1e-9)
     np.testing.assert_allclose(c, c_ex, rtol=1e-9, atol=1e-9)
 
@@ -284,7 +284,7 @@ def test_window_projection_is_the_dense_projection(rng):
 def test_rate_weighted_prior_keeps_the_projection_limit(rng):
     """The λ-narrowing field precision W_c(M + κ(hΛ)ᵀM(hΛ)) is local in time, so the sweeps still
     converge to the dense projection with that metric."""
-    from dimswe.inversion.core.lsr import (DiagonalRate, ProjectionOptions, projection_lsr, rate_weighted_field,
+    from dimswe.inversion.core.lsr import (DiagonalRate, ProjectionOptions, lsr_field, rate_weighted_field,
                                            wiener_prior)
     N, n, h = 3, 8, 0.1
     A = np.diag([0.5, 0.95, 1.1])
@@ -295,19 +295,19 @@ def test_rate_weighted_prior_keeps_the_projection_limit(rng):
     rate = DiagonalRate(st)
     prior = rate_weighted_field(base, st.space, rate, kappa=5.0)
     v, c = vb.copy(), np.zeros((n, N))
-    projection_lsr(st, obs, v, c, ProjectionOptions(sweeps=600, block=2, tol=1e-14), prior=prior)
+    lsr_field(st, obs, v, c, ProjectionOptions(sweeps=600, block=2, tol=1e-14), prior=prior)
     M = np.diag(st.space.m)
     K = base.Wc[0] * (M + 5.0 * np.diag(rate.z) @ M @ np.diag(rate.z))
     v_ex, c_ex = _dense_window_solution(st, n, base.G, vb, np.zeros((n, N)), None, K=K)
     np.testing.assert_allclose(c, c_ex, rtol=1e-6, atol=1e-8)
     # and the stable mode's field shrinks relative to the unweighted prior
     v0, c0 = vb.copy(), np.zeros((n, N))
-    projection_lsr(st, obs, v0, c0, ProjectionOptions(sweeps=600, block=2, tol=1e-14), prior=base)
+    lsr_field(st, obs, v0, c0, ProjectionOptions(sweeps=600, block=2, tol=1e-14), prior=base)
     assert np.linalg.norm(c[:, 0]) < np.linalg.norm(c0[:, 0])
 
 
 def test_wiener_prior_masks_components_without_field(rng):
-    from dimswe.inversion.core.lsr import ProjectionOptions, projection_lsr, wiener_prior
+    from dimswe.inversion.core.lsr import ProjectionOptions, lsr_field, wiener_prior
     st = l96.L96Stepper(N=8, h=0.02)
     x0 = _attractor_state(st, rng)
     traj = l96.truth_trajectory(st, x0, 8)
@@ -315,7 +315,7 @@ def test_wiener_prior_masks_components_without_field(rng):
     sig_c = np.where(np.arange(8) < 4, 1.0, 0.0)
     prior = wiener_prior(st, obs, sigma_obs=np.full(8, 0.1), sigma_bg=np.full(8, 1.0), sigma_c=sig_c)
     v, c = traj + 0.1 * rng.standard_normal(traj.shape), np.zeros((8, 8))
-    projection_lsr(st, obs, v, c, ProjectionOptions(sweeps=2, block=2), prior=prior)
+    lsr_field(st, obs, v, c, ProjectionOptions(sweeps=2, block=2), prior=prior)
     assert np.all(c[:, 4:] == 0.0) and np.any(c[:, :4] != 0.0)
 
 
