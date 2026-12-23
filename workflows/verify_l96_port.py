@@ -126,24 +126,6 @@ def ramped_field_inversion(psi, obs, background, *, w, w0, ws, tol):
     return v, c, trace
 
 
-def lbfgs_julia_first_step(fg, x0, **kwargs):
-    """The port's L-BFGS with Julia's first step, to isolate that one difference.
-
-    ``lbfgs!`` scales the first step to ``1e-3 ‖x‖``, the port to ``1e-3 max(‖x‖, 1)``: 100 times
-    longer from ``THETA0``. L-BFGS is otherwise invariant to a uniform scaling of ``x``, so running
-    the port in ``z = x / s`` with ``‖z₀‖ > 1`` gives Julia's iteration.
-    """
-    s = 1e-3 * np.linalg.norm(x0)
-
-    def scaled(z):
-        f, g = fg(s * z)
-        return f, s * g
-
-    res = lbfgs(scaled, x0 / s, **kwargs)
-    res.x = s * res.x
-    return res
-
-
 def cubic_features(x):
     """``[1, x, x², x³]`` per entry of ``x``."""
     x = x.ravel()
@@ -275,12 +257,11 @@ def checks(ref):
     return out
 
 
-def rollout(ref, pattern, k, julia_first_step):
+def rollout(ref, pattern, k):
     """README step 6 (and its scores)."""
     loss, train, val = rollout_problem(ref, pattern, k)
     start = time.perf_counter()
-    minimise = lbfgs_julia_first_step if julia_first_step else lbfgs
-    res = minimise(lambda th: loss(th, train, True), THETA0, maxit=300, gtol=1e-7)
+    res = lbfgs(lambda th: loss(th, train, True), THETA0, maxit=300, gtol=1e-7)
     out = {"train": loss(res.x, train, False)[0], "val": loss(res.x, val, False)[0], "its": res.trace[-1][0],
            "evals": res.trace[-1][3], "message": res.message, "seconds": time.perf_counter() - start,
            "gnorm_ratio": res.trace[-1][2] / res.trace[0][2],
@@ -367,8 +348,7 @@ def table(ref, outdir):
         line(f"{pattern} background state", chk[pattern]["background_state"], r["background_state"])
         rows(f"{pattern} oracle", chk[pattern]["oracle"], r["oracle"])
         for k in ks:
-            for suffix, label in (("", ""), ("_julia_first_step", " [Julia's first step]")):
-                rows(f"{pattern} k={k}{label}", load(f"rollout_{pattern}_{k}{suffix}"), r[f"k{k}"])
+            rows(f"{pattern} k={k}", load(f"rollout_{pattern}_{k}"), r[f"k{k}"])
         e = load(f"em0_{pattern}")
         for i, s in enumerate((1, 10, 50)):
             line(f"{pattern} EM0 defect, sweep {s}", e["trace"][s - 1][1], r["sweeps"]["defect"][i])
@@ -379,11 +359,10 @@ def table(ref, outdir):
 
 
 def stage_commands():
-    """The arguments of every stage: EM0, the rollouts, the checks, and the rollouts again with Julia's
-    first L-BFGS step (the one known difference between the codes)."""
+    """The arguments of every stage: EM0, the rollouts and the checks."""
     em0s = [["em0", p] for p in ROLLOUT_KS]
     rollouts = [["rollout", p, str(k)] for k in (256, 64, 16, 4, 1) for p in ROLLOUT_KS if k in ROLLOUT_KS[p]]
-    return em0s + rollouts + [["checks"]] + [[*cmd, "--julia-first-step"] for cmd in rollouts]
+    return em0s + rollouts + [["checks"]]
 
 
 def stage_name(cmd):
@@ -422,8 +401,6 @@ def main():
     ap.add_argument("--out", required=True, type=pathlib.Path)
     ap.add_argument("--jobs", type=int, default=4, help="all: stages run at the same time")
     ap.add_argument("--tol", type=float, default=1e-13, help="block CG tolerance (the reference solves densely)")
-    ap.add_argument("--julia-first-step", action="store_true",
-                    help="rollout: scale the first L-BFGS step as lbfgs! does (diagnostic; not the port's step)")
     args = ap.parse_args()
     ref = Reference(args.ref)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -436,8 +413,8 @@ def main():
     if args.stage == "checks":
         res = checks(ref)
     elif args.stage == "rollout":
-        res = rollout(ref, args.pattern, args.k, args.julia_first_step)
-        cmd += [args.pattern, str(args.k)] + ["julia-first-step"] * args.julia_first_step
+        res = rollout(ref, args.pattern, args.k)
+        cmd += [args.pattern, str(args.k)]
     else:
         res = em0(ref, args.pattern, args.tol)
         cmd += [args.pattern]

@@ -358,3 +358,16 @@ def test_lbfgs_minimises_rosenbrock():
                    np.array([-400 * x[0] * (x[1] - x[0]**2) - 2 * (1 - x[0]), 200 * (x[1] - x[0]**2)]))
     res = lbfgs(f, np.array([-1.2, 1.0]), maxit=500, gtol=1e-10)
     np.testing.assert_allclose(res.x, [1.0, 1.0], atol=1e-5)
+
+
+@pytest.mark.parametrize("x0, length", [([3e-3, 4e-3], 5e-6), ([3.0, 4.0], 5e-3), ([0.0, 0.0], 1e-3)])
+def test_lbfgs_first_step_length(x0, length):
+    """The first trial step is ``1e-3 ‖x₀‖`` long, as in Julia's ``lbfgs!``, and ``1e-3`` from zero."""
+    x0, trials = np.array(x0), []
+
+    def f(x):
+        trials.append(x.copy())
+        return 0.5 * np.sum((x - 10.0)**2), x - 10.0
+
+    lbfgs(f, x0, maxit=1)
+    np.testing.assert_allclose(np.linalg.norm(trials[1] - x0), length, rtol=1e-9)

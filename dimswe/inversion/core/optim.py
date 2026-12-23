@@ -25,7 +25,7 @@ def lbfgs(fg: Callable[[np.ndarray], Tuple[float, np.ndarray]], x0: np.ndarray, 
     """Minimise ``f`` with L-BFGS (two-loop recursion, ``H₀ = γI``, ``γ = sᵀy/yᵀy``).
 
     ``fg(x) -> (f, g)``. Armijo backtracking (``c₁ = 1e-4``, halving; the first step scaled to
-    ``‖d‖ = 1e-3 ‖x‖``). Stops at ``maxit``, ``‖g‖ ≤ gtol ‖g₀‖``, or (``ftol > 0``) after
+    ``‖d‖ = 1e-3 ‖x‖`` as in ``lbfgs!``, or to ``1e-3`` from ``x = 0``, where ``lbfgs!`` cannot move). Stops at ``maxit``, ``‖g‖ ≤ gtol ‖g₀‖``, or (``ftol > 0``) after
     ``fpatience`` consecutive iterations that each lower ``f`` by at most ``ftol |f|``.
     """
     x = np.array(x0, dtype=float)
@@ -34,7 +34,7 @@ def lbfgs(fg: Callable[[np.ndarray], Tuple[float, np.ndarray]], x0: np.ndarray, 
     S, Y, rho = [], [], []
     nfg, nflat = 1, 0
     res = LBFGSResult(x, f, [(0, f, g0, 1)])
-    first_scale = lambda: 1e-3 * max(np.linalg.norm(x), 1.0) / max(np.linalg.norm(g), 1e-300)
+    first_scale = lambda: 1e-3 * (np.linalg.norm(x) or 1.0) / max(np.linalg.norm(g), 1e-300)
     for it in range(1, maxit + 1):
         q = -g.copy()
         alpha = np.zeros(len(S))
