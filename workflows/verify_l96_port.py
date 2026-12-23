@@ -111,7 +111,7 @@ def ramped_field_inversion(psi, obs, background, *, w, w0, ws, tol, current_back
     """E-step 0 of em_l96_lib.jl: one port sweep per value of ``w``, with the ramp ``:first``
     ``w_rel = w + (w0 − w) min(1, (d/d₀)²)`` (``w0 = None``: fixed ``w``).
 
-    ``current_background``: use :func:`sweep_current_background` instead of the port's sweep.
+    ``current_background``: use :func:`julia_sweep` instead of the port's sweep.
     Returns ``v``, ``c`` and per sweep ``(w_rel, defect)``.
     """
     v, c = background.copy(), np.zeros((obs.n, obs.size))
@@ -122,7 +122,7 @@ def ramped_field_inversion(psi, obs, background, *, w, w0, ws, tol, current_back
     for _ in range(SWEEPS):
         opts = lsr.ProjectionOptions(w=wrel, ws=ws, nu=NU, sweeps=1, block=gap, tol=tol)
         if current_background:
-            sweep_current_background(psi, obs, v, c, opts)
+            julia_sweep(psi, obs, v, c, opts)
             d = lsr.defect_rms(psi, v, c)
         else:
             d, = lsr.projection_lsr(psi, obs, v, c, opts)
@@ -132,14 +132,14 @@ def ramped_field_inversion(psi, obs, background, *, w, w0, ws, tol, current_back
     return v, c, trace
 
 
-def sweep_current_background(psi, obs, v, c, opts):
-    """The port's sweep with Julia's ``ν²`` term, to isolate that one difference.
+def julia_sweep(psi, obs, v, c, opts):
+    """The sweep of ``lsr_field!`` as em_l96_lib.jl ``lsr_sweep!`` calls it, from the port's block solve.
 
-    ``lsr_field!`` centres the ``ν²`` part of the state term on the block's *current* state
-    (``_field_refs``: ``b = W_d y + ν² w_b u``) and only the data part on the sweep's start;
-    the port centres both on the sweep's start. They differ on the end points that the red pass has moved
-    before the black pass. ``ref`` below makes the port's gradient ``G (v − ref)`` equal
-    ``W_d (v − start)``.
+    The port centres every block on the states it starts from and passes nothing else (LSR paper Alg. 4.2).
+    ``lsr_sweep!`` centres the data part ``W_d`` of the state metric on the *sweep's* start in both
+    colours and passes red's multipliers to black, which is the same for linear dynamics; it centres the
+    ``ν²`` part on the block's current state (``_field_refs``: ``b = W_d y + ν² w_b u``) without
+    compensating for the multipliers. ``ref`` below makes the gradient ``G (v − ref)`` equal ``W_d (v − start)``.
     """
     prior = lsr.scalar_prior(psi, obs, opts)
     G = np.asarray(prior.G)
@@ -408,7 +408,7 @@ def table(ref, outdir):
                 fit = load(f"rollout_{pattern}_{k}{suffix}")
                 fit |= {key: fit[key] * scale for key in ("train", "val")}
                 rows(f"{pattern} k={k}{label}", fit, r[f"k{k}"])
-        for suffix, label in (("", ""), ("_current_background", " [Julia's ν² centring]")):
+        for suffix, label in (("", ""), ("_current_background", " [Julia's sweep]")):
             e = load(f"em0_{pattern}{suffix}")
             for i, s in enumerate((1, 10, 50)):
                 line(f"{pattern} EM0{label} defect, sweep {s}", e["trace"][s - 1][1], r["sweeps"]["defect"][i])
@@ -419,8 +419,8 @@ def table(ref, outdir):
 
 
 def stage_commands():
-    """The arguments of every stage, longest first: EM0, the rollouts, the checks; then the same with the
-    diagnostic flags that each isolate one known difference between the codes."""
+    """The arguments of every stage: EM0, the rollouts and the checks, and the EM0 and rollout stages with
+    the diagnostic flags that each remove a known difference between the codes."""
     em0s = [["em0", p] for p in ROLLOUT_KS]
     rollouts = [["rollout", p, str(k)] for k in (256, 64, 16, 4, 1) for p in ROLLOUT_KS if k in ROLLOUT_KS[p]]
     return (em0s + [[*cmd, "--current-background"] for cmd in em0s] + rollouts + [["checks"]]
@@ -464,7 +464,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=4, help="all: stages run at the same time")
     ap.add_argument("--tol", type=float, default=1e-13, help="block CG tolerance (the reference solves densely)")
     ap.add_argument("--current-background", action="store_true",
-                    help="em0: centre the ν² term as lsr_field! does (diagnostic; not the port's sweep)")
+                    help="em0: sweep as lsr_field! does (diagnostic; not the port's sweep)")
     ap.add_argument("--julia-first-step", action="store_true",
                     help="rollout: scale the first L-BFGS step as lbfgs! does (diagnostic; not the port's step)")
     args = ap.parse_args()

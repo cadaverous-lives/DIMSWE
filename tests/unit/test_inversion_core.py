@@ -215,7 +215,7 @@ def test_lsr_sweeps_converge_to_dense_minimiser(rng, block, order):
 
 
 def test_projection_lsr_converges_to_the_projection_of_the_start(rng):
-    """NOTE_LSR_FILTER.md Lemma 1: re-anchored sweeps (fresh multipliers, ĉ = c) converge to the
+    """NOTE_LSR_FILTER.md Lemma 1: sweeps centred on the current iterate converge to the
     single projection of (v_b, 0) onto the dynamics in the prior's metric (here the Wiener prior)."""
     from dimswe.inversion.core.lsr import ProjectionOptions, projection_lsr, wiener_prior
     N, n, h = 3, 8, 0.1
@@ -230,6 +230,40 @@ def test_projection_lsr_converges_to_the_projection_of_the_start(rng):
     v_ex, c_ex = _dense_window_solution(st, n, prior.G, vb, np.zeros((n, N)), prior.Wc[0])
     np.testing.assert_allclose(v, v_ex, rtol=1e-6, atol=1e-8)
     np.testing.assert_allclose(c, c_ex, rtol=1e-6, atol=1e-8)
+
+
+@pytest.mark.parametrize("block", [1, 4])
+def test_projection_sweep_is_red_then_black_projection(rng, block):
+    """Nonlinear dynamics (LSR paper Alg. 4.2): each colour is the projection of the states and fields
+    it starts from onto the block dynamics linearised there, so black sees red's update of the shared points."""
+    from dimswe.inversion.core.lsr import block_colours, projection_lsr, scalar_prior
+    N, n = 8, 16
+    st = l96.L96Stepper(N=N, h=0.05)
+    traj = l96.truth_trajectory(st, _attractor_state(st, rng), n)
+    obs = l96.sparse_observations(traj, every=block, site_stride=2, sigma=0.1, rng=rng)
+    v = traj + 0.5 * rng.standard_normal(traj.shape)
+    c = 0.1 * rng.standard_normal((n, N))
+    opts = ProjectionOptions(w=3.0, ws=10.0, nu=0.1, sweeps=1, block=block, tol=1e-14)
+    prior = scalar_prior(st, obs, opts)
+    v_ex, c_ex = v.copy(), c.copy()
+    for colour in block_colours(n, block):
+        rows = [j for b in colour for j in range(b * block, (b + 1) * block)]
+        # the colour's constraints p_{j+1} − A_j p_j − h q_j = d_j on (p, q)
+        C, d = np.zeros((len(rows), N, (2 * n + 1) * N)), np.zeros((len(rows), N))
+        for i, j in enumerate(rows):
+            phi, lin = st.linearise(v_ex[j], j)
+            C[i][:, j * N:(j + 1) * N] = -np.array([lin.jvp(e) for e in np.eye(N)]).T
+            C[i][:, (j + 1) * N:(j + 2) * N] = np.eye(N)
+            C[i][:, (n + 1 + j) * N:(n + 2 + j) * N] = -st.h * np.eye(N)
+            d[i] = phi + st.h * c_ex[j] - v_ex[j + 1]
+        C = C.reshape(-1, C.shape[-1])
+        CW = C / np.concatenate([np.ravel(prior.G), np.full(n * N, prior.Wc)])
+        z = CW.T @ np.linalg.solve(CW @ C.T, d.ravel())
+        v_ex += z[:(n + 1) * N].reshape(n + 1, N)
+        c_ex += z[(n + 1) * N:].reshape(n, N)
+    projection_lsr(st, obs, v, c, opts)
+    np.testing.assert_allclose(v, v_ex, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(c, c_ex, rtol=1e-9, atol=1e-9)
 
 
 def test_window_projection_is_the_dense_projection(rng):

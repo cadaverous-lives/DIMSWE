@@ -155,7 +155,11 @@ class Observations(Protocol):            # per point j, linear
   `ζ = (δv_a, q_a..q_{e−1})`), with `G_j = H_jᵀω_jH_j/σ² + ν² w_b M` and the field prior
   `w_N² h M`. Diagonal preconditioner from `gram_diag`, `mass_diag`, `linear_diag`.
 * `lsr.projection_sweep(...)`: red-black (or red-black-red) sweep over blocks, the
-  projection-LSR E-step of `em_l96_lib.estep` (re-anchored each sweep, `ĉ = c`).
+  projection-LSR E-step, in the form of the LSR paper's Alg. 4.2: each block is centred on the
+  states and fields it starts from (black sees red's update of the shared points) and no
+  multipliers are passed. LSRMGinT's `lsr_field!` as called by `em_l96_lib.estep` centres both
+  colours on the sweep's start and passes red's multipliers: the same sweep for linear dynamics and
+  `ν = 0`, different at second order otherwise. The study numbers above predate this change.
 * `lsr.lsr_estep(...)`: the GN-system preconditioner of `joint_lib.lsr_estep`, for the
   later GN–Krylov port (same block operators, linear right-hand side).
 * `objectives.rollout_loss(theta, windows, k)`: value + gradient by one forward and one

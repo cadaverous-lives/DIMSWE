@@ -1,6 +1,6 @@
 """LSR block sweeps for field inversion, matrix free.
 
-Port of LSRMGinT.jl ``src/pde/lsr_field_pde.jl`` (``lsr_field!`` with the ``:shoot`` block
+Based on LSRMGinT.jl ``src/pde/lsr_field_pde.jl`` (``lsr_field!`` with the ``:shoot`` block
 solve) to the protocols of :mod:`.interfaces`, with two generalisations: the step is a
 whole ``Φ_θ`` (its linearisation ``∂Φ/∂v`` replaces ``Ψ' + h N_x'``), and the field prior
 is a mass-matrix norm.
@@ -18,8 +18,9 @@ their end points). Each block takes one Gauss–Newton step of its own sub-probl
 neighbours frozen and coupled through their multipliers; red blocks first, then black
 (``order="rbr"`` adds a second red pass). Blocks of one colour are independent.
 
-Projection LSR (the EM0 E-step) calls this repeatedly with ``ref = v`` and ``ĉ = c``
-re-anchored at the current iterate; see :func:`projection_lsr`.
+Projection LSR (the EM0 E-step) is the alternating projection of the LSR paper instead (Alg. 4.2):
+every block is centred on the states and fields it starts from and no multipliers are passed; see
+:func:`projection_sweep`.
 """
 
 from __future__ import annotations
@@ -76,11 +77,11 @@ def projection_precisions(stepper: Stepper, obs: Observations, ws: float, nu: fl
 @dataclass
 class BlockStep:
     """A block solve's state updates ``p`` (``(L+1, N)``), field updates ``q`` (``(L, N)``),
-    multipliers ``lam`` (``(L, N)``, dual) and CG iterations."""
+    multipliers ``lam`` (``(L, N)``, dual; ``None`` if not asked for) and CG iterations."""
 
     p: np.ndarray
     q: np.ndarray
-    lam: np.ndarray
+    lam: Optional[np.ndarray]
     iterations: int
 
 
@@ -126,7 +127,8 @@ def shoot_adjoint(lins: Sequence[Linearisation], R, h):
 def block_shoot(lins: Sequence[Linearisation], defects: Sequence[np.ndarray], G: Sequence[np.ndarray],
                 g: Sequence[np.ndarray], field_mass: Callable[[np.ndarray], np.ndarray], field_diag: np.ndarray,
                 rz: Sequence[np.ndarray], h: float, *, D: Optional[np.ndarray] = None,
-                field_mask: Optional[np.ndarray] = None, tol: float = 1e-10, maxiter: int = 500) -> BlockStep:
+                field_mask: Optional[np.ndarray] = None, tol: float = 1e-10, maxiter: int = 500,
+                multipliers: bool = True) -> BlockStep:
     """One block's Gauss–Newton step in primal (shooting) form; port of ``_field_block_shoot``.
 
     Unknowns ``z = (p_0, q_0..q_{L-1})``; the other states follow the linearised dynamics
@@ -140,7 +142,8 @@ def block_shoot(lins: Sequence[Linearisation], defects: Sequence[np.ndarray], G:
     with diagonal ``field_diag``, ``rz`` its gradient. ``D``: a diagonal approximation of
     ``A_k`` for the preconditioner. ``field_mask`` (0/1 per degree of freedom) confines the
     field to the marked components (CG runs in that subspace). Multipliers follow from one more adjoint sweep:
-    ``λ_{L-1} = −(G_L p_L + g_L)``, ``λ_{k-1} = A_kᵀ λ_k − (G_k p_k + g_k)``.
+    ``λ_{L-1} = −(G_L p_L + g_L)``, ``λ_{k-1} = A_kᵀ λ_k − (G_k p_k + g_k)`` (skipped, ``lam = None``,
+    without ``multipliers``).
     """
     L = len(lins)
     G = np.asarray(G)
@@ -176,6 +179,8 @@ def block_shoot(lins: Sequence[Linearisation], defects: Sequence[np.ndarray], G:
     STATS["cg"] += sol.iterations
     Z = sol.x
     P = shoot_forward(lins, Z, h, defects)
+    if not multipliers:
+        return BlockStep(P, Z[1:].copy(), None, sol.iterations)
     lam = np.empty((L,) + g.shape[1:])
     lam[L - 1] = -(G[L] * P[L] + g[L])
     for k in range(L - 1, 0, -1):
@@ -229,6 +234,28 @@ def lsr_field_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, *, ref: np.n
     return lam
 
 
+def projection_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, prior: ProjectionPrior, *, block: int,
+                     order: str = "rb", tol: float = 1e-10, maxiter: int = 500) -> None:
+    """One sweep of alternating projections (LSR paper Alg. 4.2, with the field ``c`` as the correction), in place.
+
+    Each block ``v_0..v_L``, ``c_0..c_{L-1}`` moves to the closest point of its linearised dynamics,
+
+        min  Σ_{j=0..L} ½ ‖v_j − u_j‖²_{G_j}  +  Σ_{j=0..L-1} ½ W_c ‖c_j − c̄_j‖²_M
+        s.t. v_{j+1} = Φ(v_j) + h c_j     (one Gauss–Newton step from (u, c̄)),
+
+    centred on the states ``u`` and fields ``c̄`` it starts from: for a black block these include the red
+    pass's update of the shared end points. Nothing else is passed between blocks. With exact block solves
+    a sweep is ``P_black P_red`` in the prior's metric.
+    """
+    n = c.shape[0]
+    field_mass, field_diag = _field_metric(stepper.space, prior.Wc, prior.field_op, prior.field_op_diag)
+    G, D = np.asarray(prior.G), stepper.linear_diag()
+    for colour in block_colours(n, block, order):
+        for b in colour:
+            _block_update(stepper, v, c, None, v, c, G, prior.Wc, field_mass, field_diag, D, b * block, block, n,
+                          stepper.h, tol, maxiter, prior.field_mask)
+
+
 def _field_metric(space, Wc, field_op=None, field_op_diag=None):
     """The field prior's Hessian ``q ↦ W q`` and its diagonal: ``W_c M`` unless ``field_op`` is given."""
     if field_op is not None:
@@ -238,7 +265,9 @@ def _field_metric(space, Wc, field_op=None, field_op_diag=None):
 
 def _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, D, s0, L, n, h, tol, maxiter,
                   field_mask=None):
-    """Linearise one block (steps s0..s0+L-1), solve it, and write its updates back."""
+    """Linearise one block (steps s0..s0+L-1), solve it, and write its updates back.
+
+    ``lam = None``: a block on its own, without the neighbours' multipliers."""
     lins, defects = [], []
     for k in range(L):
         phi, lin = stepper.linearise(v[s0 + k], s0 + k)
@@ -248,22 +277,23 @@ def _block_update(stepper, v, c, lam, ref, chat, G, Wc, field_mass, field_diag, 
     Gb = G[s0:s0 + L + 1]
     g = Gb * (v[s0:s0 + L + 1] - ref[s0:s0 + L + 1])
     # the neighbours' frozen multipliers: λ_{s0-1} on the start point, −A_endᵀ λ_{s0+L} on the end point
-    if s0 > 0:
+    if lam is not None and s0 > 0:
         g[0] += lam[s0 - 1]
-    if s0 + L < n:
+    if lam is not None and s0 + L < n:
         _, lin_end = stepper.linearise(v[s0 + L], s0 + L)
         g[L] -= lin_end.vjp(lam[s0 + L])
         STATS["steps"] += 1
         STATS["vjp"] += 1
     rz = [field_mass(c[s0 + k] - chat[s0 + k]) for k in range(L)]
     res = block_shoot(lins, defects, Gb, g, field_mass, field_diag, rz, h, D=D, field_mask=field_mask,
-                      tol=tol, maxiter=maxiter)
+                      tol=tol, maxiter=maxiter, multipliers=lam is not None)
     if not (np.all(np.isfinite(res.p)) and np.all(np.isfinite(res.q))):
         STATS["nonfinite_blocks"] += 1
         return
     v[s0:s0 + L + 1] += res.p
     c[s0:s0 + L] += res.q
-    lam[s0:s0 + L] = res.lam
+    if lam is not None:
+        lam[s0:s0 + L] = res.lam
 
 
 # ---------------------------------------------------------------------------
@@ -411,18 +441,16 @@ def projection_lsr(stepper: Stepper, obs: Observations, v: np.ndarray, c: np.nda
                    onsweep: Optional[Callable[[int, np.ndarray, np.ndarray], None]] = None):
     """Projection-LSR sweeps from ``(v, c)``, in place; returns the defect RMS per sweep.
 
-    Each sweep re-anchors at the current iterate (``ref = v``, ``ĉ = c``, fresh multipliers),
-    so the data enter only through the start (``v`` remapped to the observations): with exact
-    block solves the sweeps converge to the projection of the start onto the dynamics in the
+    Each :func:`projection_sweep` is centred on the current iterate, so the data enter only through
+    the start (``v`` remapped to the observations) and the metric's weights: for linear dynamics and
+    exact block solves the sweeps converge to the projection of the start onto the dynamics in the
     prior's metric (NOTE_LSR_FILTER.md Lemma 1). ``prior`` defaults to :func:`scalar_prior`.
     """
     block = opts.block or data_interval
     prior = prior or scalar_prior(stepper, obs, opts)
     trace = []
     for s in range(opts.sweeps):
-        lsr_field_sweep(stepper, v, c, ref=v.copy(), chat=c.copy(), G=prior.G, Wc=prior.Wc, block=block,
-                        field_mask=prior.field_mask, field_op=prior.field_op, field_op_diag=prior.field_op_diag,
-                        order=opts.order, tol=opts.tol, maxiter=opts.maxiter)
+        projection_sweep(stepper, v, c, prior, block=block, order=opts.order, tol=opts.tol, maxiter=opts.maxiter)
         trace.append(defect_rms(stepper, v, c))
         if onsweep is not None:
             onsweep(s, v, c)
