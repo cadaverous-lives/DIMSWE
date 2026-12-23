@@ -19,13 +19,19 @@ Branch `claude/project-thread-pxz52v` (off `main`).
   problem: projection LSR is alternating proximal projections onto the blocks' constraint sets,
   whose limit is the projection of the start onto their intersection only when the sets are
   affine (linear dynamics, exact block solves: NOTE_LSR_FILTER.md Lemma 1, von Neumann's
-  alternating projections). For nonlinear dynamics it lands elsewhere on the manifold. On the 6×6 grid (2 steps, full observations, 1 % noise) the sweeps with exact block
-  solves end 5e-6 from it (relative to its move from the background), which is the curvature gap,
-  the relative defect falls ~10× per sweep, and the state error drops from 1.4e-4 (data) to 8.9e-5.
-  Capping the inner CG (`--cg-maxiter`) moves the limit, since every sweep re-anchors at the
-  current iterate: 5 iterations land 2 % (state) / 4 % (field) from the reference with the same
-  state error (8.851e-5 vs 8.850e-5) at a fifth of the CG work; 2 iterations land 9 % / 24 % away
-  (state error 9.1e-5).
+  alternating projections). For nonlinear dynamics it lands elsewhere on the manifold.
+  On the 6×6 grid (`tests/mtswe-h1-moist.cfg`, 20 steps of spin-up, 2 steps, every value
+  observed, noise 1 % of each field's spread, `--noise-scale std`), with the paper-centred sweep
+  (`projection_sweep`): exact block solves end 1.1e-6 (state) / 4.6e-7 (field) from the
+  reference, relative to its move from the background and to its field (the curvature gap); the
+  relative defect falls ~10× per sweep; the state error drops from 1.37e-4 (data) to 1.135e-4.
+  Capping the inner CG (`--cg-maxiter`) moves the limit, since each sweep is centred on the
+  iterate it starts from: 5 iterations land 1.2 % / 0.5 % away with state error 1.137e-4, at a
+  fifth of the CG work; 2 iterations land 45 % / 19 % away, yet with a lower state error,
+  1.059e-4 (the truncated solves damp the noise further). LSRMGinT's sweep (both colours centred
+  on the sweep's start, red's multipliers passed to black) gives nearly the same numbers on this
+  problem: 4.6e-6 / 1.9e-6 from the reference with exact solves, 1.2 % / 0.5 % with 5
+  iterations, 44 % / 18 % with 2.
 * Study setup (`workflows/fieldinv_study.sh`): full observations with noise relative to each
   field's climatological RMS (`--noise-scale rms`), on the rain-active double vortex of Arjun's
   Test 2B (`workflows/examples/fieldinv_rain_active.cfg`, supersaturated start through
@@ -159,7 +165,7 @@ class Observations(Protocol):            # per point j, linear
   states and fields it starts from (black sees red's update of the shared points) and no
   multipliers are passed. LSRMGinT's `lsr_field!` as called by `em_l96_lib.estep` centres both
   colours on the sweep's start and passes red's multipliers: the same sweep for linear dynamics and
-  `ν = 0`, different at second order otherwise. The study numbers above predate this change.
+  `ν = 0`, different at second order otherwise (on the 6×6 check above their limits agree to 5e-6 of the move).
 * `lsr.lsr_estep(...)`: the GN-system preconditioner of `joint_lib.lsr_estep`, for the
   later GN–Krylov port (same block operators, linear right-hand side).
 * `objectives.rollout_loss(theta, windows, k)`: value + gradient by one forward and one
