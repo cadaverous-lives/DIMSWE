@@ -234,6 +234,21 @@ def estep_options(args):
                              order=args.order, tol=args.cgtol, maxiter=args.cg_maxiter)
 
 
+def field_errors(err2, true2):
+    """Per-field relative errors from squared error and truth norms (dicts over fields).
+
+    Returns ``{field: ‖e_f‖/‖x_f‖}`` with ``None`` for a field that is zero in the truth (listed
+    under ``"zero_truth"``), and ``"normalised"``: the RMS of the per-field relative errors over the
+    fields with a nonzero truth, so that every field counts the same whatever its units (the plain
+    global relative error is dominated by the largest field, the entropy density S).
+    """
+    out = {f: (float(np.sqrt(err2[f] / true2[f])) if true2[f] > 0 else None) for f in err2}
+    rel = [r for r in out.values() if r is not None]
+    out["normalised"] = float(np.sqrt(np.mean(np.square(rel)))) if rel else None
+    out["zero_truth"] = [f for f in err2 if true2[f] <= 0]
+    return out
+
+
 class EStepMonitor:
     """Per-sweep diagnostics of the field inversion against the truth and, optionally, the reference.
 
@@ -261,8 +276,13 @@ class EStepMonitor:
 
     def summary(self, v, c):
         traj = self.prob["traj"]
-        # a field that is absent from the truth (no rain yet) gets its absolute error
+        sl = self.prob["space"].slices
+        # state_relerr: one relative error over all fields (mass norm, all time points), which the
+        # largest field dominates; state_relerr_fields: per field, and their field-normalised RMS
         row = {"state_relerr": self.norm(v - traj) / self.norm(traj),
+               "state_relerr_fields": field_errors({f: self.norm(v - traj, f) ** 2 for f in sl},
+                                                   {f: self.norm(traj, f) ** 2 for f in sl}),
+               # a field that is absent from the truth (no rain yet) gets its absolute error
                "field_relerr": {f: self.norm(c - self.c_true, f) / (self.norm(self.c_true, f) or 1.0)
                                 for f in self.fields},
                "field_norm": {f: self.norm(c, f) for f in self.fields}}
@@ -336,16 +356,22 @@ def _log(it, x, f, g):
 # ---------------------------------------------------------------------------
 
 def forecast_errors(prob, model, theta, start):
-    """Relative error per moist field of a forecast from the truth at ``start`` to the window's end."""
+    """Relative errors of a forecast from the truth at ``start`` to the window's end, per step.
+
+    Each step's entry has the relative error (Euclidean norm of the dof values) of every field,
+    ``None`` for a field that is zero in the truth, the field-normalised RMS ``"normalised"``
+    (:func:`field_errors`), ``"zero_truth"``, and ``"global"``, one relative error over all fields.
+    """
     model.theta = theta
     traj, sl = prob["traj"], prob["space"].slices
     x = traj[start].copy()
     errs = []
     for j in range(start, traj.shape[0] - 1):
         x = model.step(x, j)
-        errs.append({f: float(np.linalg.norm(x[sl[f]] - traj[j + 1, sl[f]]) / max(np.linalg.norm(traj[j + 1, sl[f]]),
-                                                                                    1e-300))
-                     for f in ("h", "S", "Qv", "Qc", "Qr")})
+        e, t = x - traj[j + 1], traj[j + 1]
+        row = field_errors({f: float(e[s] @ e[s]) for f, s in sl.items()}, {f: float(t[s] @ t[s]) for f, s in sl.items()})
+        row["global"] = float(np.linalg.norm(e) / np.linalg.norm(t))
+        errs.append(row)
     return errs
 
 

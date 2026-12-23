@@ -20,7 +20,11 @@ def test_driver_runs_and_writes_results(tmp_path, method, extra):
     res = json.loads((out / "result.json").read_text())
     assert np.isfinite(res["work"]["fse"]) and res["work"]["fse"] > 0
     assert len(res["forecast"]["learned"]) == 4
-    assert all(np.isfinite(v) for e in res["forecast"]["learned"] for v in e.values())
+    for e in res["forecast"]["learned"]:
+        assert np.isfinite(e["global"]) and np.isfinite(e["normalised"])
+        # per-field errors, None for a field that is zero in the truth (rain before onset)
+        assert all(e[f] is None if f in e["zero_truth"] else np.isfinite(e[f])
+                   for f in ("v", "h", "S", "Qv", "Qc", "Qr"))
     if method == "em0":
         d = res["info"]["defects"]
         assert len(d) == 2 and d[1] < d[0]          # the projection sweeps pull onto the dynamics
@@ -44,6 +48,9 @@ def test_estep_reference_and_capped_inner_solves(tmp_path):
     assert sw[-1]["defect_rel"] < sw[0]["defect_rel"]
     assert sw[-1]["ref_dist_v"] < 0.2                            # near the exact projection
     assert sw[-1]["state_relerr"] < res["info"]["background"]["state_relerr"]   # the noise is filtered
+    after, before = sw[-1]["state_relerr_fields"], res["info"]["background"]["state_relerr_fields"]
+    assert after["normalised"] < before["normalised"]
+    assert all(after[f] < before[f] for f in ("v", "h", "S", "Qv"))            # in every field
 
 
 def test_summary_tables(tmp_path):

@@ -13,6 +13,11 @@ import json
 import pathlib
 
 
+STATE_NOTE = ("State errors are relative, in the mass norm over all time points: global (all fields at once, "
+              "dominated by the entropy density S), normalised (the RMS of the per-field relative errors over "
+              "the fields with a nonzero truth) and per field (0: the field is zero in the truth).")
+
+
 def _load(path: pathlib.Path):
     """The parsed ``result.json`` of a run directory, or ``None``."""
     f = path / "result.json"
@@ -22,6 +27,13 @@ def _load(path: pathlib.Path):
 def _fmt(x, spec=".2e"):
     """A number in ``spec``, or ``-`` when missing."""
     return "-" if x is None else format(x, spec)
+
+
+def _fields(errs, keys=("v", "h", "S", "Qv", "Qc", "Qr")):
+    """Per-field relative errors as ``f 1.2e-03 / ...`` (``0`` marks a field that is zero in the truth)."""
+    if not errs:
+        return "-"
+    return " / ".join(f"{k} {'0' if errs.get(k) is None else _fmt(errs[k])}" for k in keys if k in errs)
 
 
 def _table(head, rows):
@@ -52,22 +64,25 @@ def cgcap_table(root: pathlib.Path) -> str:
     for d in sorted((root / "cgcap").glob("cap*"), key=lambda p: int(p.name[3:])):
         r = _load(d)
         if r is None:
-            rows.append([d.name[3:], "missing"] + ["-"] * 8)
+            rows.append([d.name[3:], "missing"] + ["-"] * 10)
             continue
         sw = r["info"]["sweeps"]
         last = sw[-1]
         # first sweep whose relative defect is below 1e-8 (the dynamics satisfied)
         conv = next((s["sweep"] for s in sw if s["defect_rel"] < 1e-8), None)
         fe = last["field_relerr"]
+        sf = last.get("state_relerr_fields", {})
         rows.append([d.name[3:], len(sw), conv or "-", last["cg"], _fmt(last["seconds"], ".0f"),
                      _fmt(last.get("ref_dist_v")), _fmt(last.get("ref_dist_c")), _fmt(last["state_relerr"]),
+                     _fmt(sf.get("normalised")), _fields(sf),
                      " / ".join(f"{k} {_fmt(v, '.2f')}" for k, v in fe.items())])
     if not rows:
         return ""
     head = ["CG cap", "sweeps", "sweeps to defect < 1e-8", "CG total", "seconds", "dist. to ref. (v)",
-            "dist. to ref. (c)", "state rel. err.", "field rel. err."]
+            "dist. to ref. (c)", "state rel. err. (global)", "state rel. err. (normalised)", "state rel. err. per field",
+            "field rel. err."]
     return ("## Inner CG cap\n\nDistances are relative to the reference's move from the background (v) and to "
-            "its field (c).\n\n" + _table(head, rows))
+            "its field (c). " + STATE_NOTE + "\n\n" + _table(head, rows))
 
 
 def estep_table(root: pathlib.Path) -> str:
@@ -76,16 +91,21 @@ def estep_table(root: pathlib.Path) -> str:
     for d in sorted((root / "estep").glob("seed*")):
         r = _load(d)
         if r is None:
-            rows.append([d.name, "missing"] + ["-"] * 5)
+            rows.append([d.name, "missing"] + ["-"] * 7)
             continue
         last = r["info"]["sweeps"][-1]
+        bg = r["info"]["background"]
         rows.append([d.name, last["sweep"], last["cg"], _fmt(last["seconds"], ".0f"), _fmt(last["defect_rel"]),
-                     f"{_fmt(last['state_relerr'])} ({_fmt(r['info']['background']['state_relerr'])})",
+                     f"{_fmt(last['state_relerr'])} ({_fmt(bg['state_relerr'])})",
+                     f"{_fmt(last.get('state_relerr_fields', {}).get('normalised'))} "
+                     f"({_fmt(bg.get('state_relerr_fields', {}).get('normalised'))})",
+                     _fields(last.get("state_relerr_fields")),
                      " / ".join(f"{k} {_fmt(v, '.2f')}" for k, v in last["field_relerr"].items())])
     if not rows:
         return ""
-    head = ["E-step", "sweeps", "CG total", "seconds", "defect (rel.)", "state rel. err. (data)", "field rel. err."]
-    return "## E-steps of the training window\n\n" + _table(head, rows)
+    head = ["E-step", "sweeps", "CG total", "seconds", "defect (rel.)", "state rel. err. global (data)",
+            "state rel. err. normalised (data)", "state rel. err. per field", "field rel. err."]
+    return "## E-steps of the training window\n\n" + STATE_NOTE + "\n\n" + _table(head, rows)
 
 
 def train_table(root: pathlib.Path) -> str:
@@ -94,18 +114,22 @@ def train_table(root: pathlib.Path) -> str:
     for d in sorted((root / "train").glob("*")):
         r = _load(d)
         if r is None:
-            rows.append([d.name, "missing"] + ["-"] * 7)
+            rows.append([d.name, "missing"] + ["-"] * 10)
             continue
         fl, fn = r["forecast"]["learned"][-1], r["forecast"]["no_moist_physics"][-1]
         info = r["info"]
         rows.append([d.name, info.get("iterations", "-"), _fmt(r["work"]["train_seconds"], ".0f"),
-                     _fmt(r["work"]["fse"], ".0f")]
-                    + [f"{_fmt(fl[f])} ({_fmt(fn[f])})" for f in ("h", "S", "Qv", "Qc", "Qr")])
+                     _fmt(r["work"]["fse"], ".0f"),
+                     f"{_fmt(fl.get('normalised'))} ({_fmt(fn.get('normalised'))})",
+                     f"{_fmt(fl.get('global'))} ({_fmt(fn.get('global'))})"]
+                    + [("0" if f in fl.get("zero_truth", ()) else f"{_fmt(fl.get(f))} ({_fmt(fn.get(f))})")
+                       for f in ("v", "h", "S", "Qv", "Qc", "Qr")])
     if not rows:
         return ""
-    head = ["run", "L-BFGS its", "seconds", "FSE", "h", "S", "Qv", "Qc", "Qr"]
+    head = ["run", "L-BFGS its", "seconds", "FSE", "normalised", "global", "v", "h", "S", "Qv", "Qc", "Qr"]
     return ("## Training\n\nHeld-out forecast relative error at the window's end, learned closure "
-            "(no moist physics in brackets).\n\n" + _table(head, rows))
+            "(no moist physics in brackets): field-normalised RMS, global, and per field (Euclidean norm of the "
+            "dof values; 0: the field is zero in the truth).\n\n" + _table(head, rows))
 
 
 def main(argv=None):
