@@ -1,11 +1,11 @@
 """Check the L96 parts of ``dimswe.inversion`` against the Julia reference (mlparareal/LSRMGinT.jl).
 
-Follows ``experiments/lsrtheta/report/l96_port_reference/README.md`` of mlparareal (branch
+Follows ``experiments/lsrtheta/report/l96_port_reference_v3/README.md`` of mlparareal (branch
 ``lsr-theta-l96``): k-rollouts and LSR EM0 with the cubic closure, on that directory's exported
 inputs. Stages write JSON to ``--out``; ``table`` compares them with ``reference.log``. Needs
 Python 3.11 and numpy only (no Firedrake)::
 
-    R=<mlparareal>/experiments/lsrtheta/report/l96_port_reference
+    R=<mlparareal>/experiments/lsrtheta/report/l96_port_reference_v3
     python workflows/verify_l96_port.py all --jobs 8     --ref $R --out out   # every stage, then results.json and the table
     python workflows/verify_l96_port.py checks           --ref $R --out out
     python workflows/verify_l96_port.py rollout full 16  --ref $R --out out   # per pattern and k
@@ -51,7 +51,6 @@ F = 10.0
 THETA0 = np.array([1e-2, 0.0, 0.0, 0.0])
 ROLLOUT_KS = {"full": (1, 4, 16, 64, 256), "half4": (4, 16, 64, 256)}
 SWEEPS = 50
-NU = 0.1
 # joint_l96_lib.jl em0_estep: the weight w, its ramp's start w0 (None: fixed) and W_s
 EM0_SETTINGS = {"full": dict(w=3.0, w0=300.0, ws=3.0), "half4": dict(w=30.0, w0=None, ws=100.0)}
 
@@ -107,11 +106,10 @@ def interpolated_background(psi, obs):
     return v
 
 
-def ramped_field_inversion(psi, obs, background, *, w, w0, ws, tol, current_background):
+def ramped_field_inversion(psi, obs, background, *, w, w0, ws, tol):
     """E-step 0 of em_l96_lib.jl: one port sweep per value of ``w``, with the ramp ``:first``
     ``w_rel = w + (w0 − w) min(1, (d/d₀)²)`` (``w0 = None``: fixed ``w``).
 
-    ``current_background``: use :func:`julia_sweep` instead of the port's sweep.
     Returns ``v``, ``c`` and per sweep ``(w_rel, defect)``.
     """
     v, c = background.copy(), np.zeros((obs.n, obs.size))
@@ -120,37 +118,12 @@ def ramped_field_inversion(psi, obs, background, *, w, w0, ws, tol, current_back
     wrel = w if w0 is None else w0
     trace = []
     for _ in range(SWEEPS):
-        opts = lsr.ProjectionOptions(w=wrel, ws=ws, nu=NU, sweeps=1, block=gap, tol=tol)
-        if current_background:
-            julia_sweep(psi, obs, v, c, opts)
-            d = lsr.defect_rms(psi, v, c)
-        else:
-            d, = lsr.projection_lsr(psi, obs, v, c, opts)
+        opts = lsr.ProjectionOptions(w=wrel, ws=ws, sweeps=1, block=gap, tol=tol)
+        d, = lsr.lsr_field(psi, obs, v, c, opts)
         trace.append((wrel, d))
         if w0 is not None:
             wrel = w + (w0 - w) * min(1.0, (d / d0) ** 2)
     return v, c, trace
-
-
-def julia_sweep(psi, obs, v, c, opts):
-    """The sweep of ``lsr_field!`` as em_l96_lib.jl ``lsr_sweep!`` calls it, from the port's block solve.
-
-    The port centres every block on the states it starts from and passes nothing else (LSR paper Alg. 4.2).
-    ``lsr_sweep!`` centres the data part ``W_d`` of the state metric on the *sweep's* start in both
-    colours and passes red's multipliers to black, which is the same for linear dynamics; it centres the
-    ``ν²`` part on the block's current state (``_field_refs``: ``b = W_d y + ν² w_b u``) without
-    compensating for the multipliers. ``ref`` below makes the gradient ``G (v − ref)`` equal ``W_d (v − start)``.
-    """
-    prior = lsr.scalar_prior(psi, obs, opts)
-    G = np.asarray(prior.G)
-    share = 1.0 - (opts.nu**2 * lsr.trapezoid_weights(obs.n))[:, None] / G     # W_d / G  (M = I)
-    start, chat, lam = v.copy(), c.copy(), np.zeros_like(c)
-    mass, diag = lsr._field_metric(psi.space, prior.Wc)
-    for colour in lsr.block_colours(obs.n, opts.block, opts.order):
-        ref = v - share * (v - start)
-        for b in colour:
-            lsr._block_update(psi, v, c, lam, ref, chat, G, prior.Wc, mass, diag, psi.linear_diag(),
-                              b * opts.block, opts.block, obs.n, psi.h, opts.tol, opts.maxiter)
 
 
 def lbfgs_julia_first_step(fg, x0, **kwargs):
@@ -169,13 +142,6 @@ def lbfgs_julia_first_step(fg, x0, **kwargs):
     res = lbfgs(scaled, x0 / s, **kwargs)
     res.x = s * res.x
     return res
-
-
-def julia_loss_scale(ref, pattern):
-    """The port's rollout normalisation over Julia's: ``fit_rollout_lbfgs!`` takes the mean ``‖y‖²`` at the
-    data times over all sites, unobserved ones included, the port over the observed sites only."""
-    y, w = ref[f"{pattern}_obs"], ref[f"{pattern}_obs_w"].any(axis=1)
-    return objectives.observation_norm(ref.observations(pattern)) / float(np.mean(np.sum(y[w] ** 2, axis=1)))
 
 
 def cubic_features(x):
@@ -322,13 +288,13 @@ def rollout(ref, pattern, k, julia_first_step):
     return {**out, **scores(ref, pattern, res.x)}
 
 
-def em0(ref, pattern, tol, current_background):
+def em0(ref, pattern, tol):
     """README steps 7 and 8."""
     psi, obs, u = ref.psi(), ref.observations(pattern), ref[f"{pattern}_u"]
     lsr.STATS.clear()
     start = time.perf_counter()
     v, c, trace = ramped_field_inversion(psi, obs, ref[f"{pattern}_background"], tol=tol,
-                                         current_background=current_background, **EM0_SETTINGS[pattern])
+                                         **EM0_SETTINGS[pattern])
     out = {"seconds": time.perf_counter() - start, "stats": dict(lsr.STATS), "trace": trace,
            "v_vs_julia": relerr(v, ref[f"{pattern}_em0_v"]), "c_vs_julia": relerr(c, ref[f"{pattern}_em0_c"]),
            "state": relerr(v, u), "field_c": relerr(c, ref[f"{pattern}_cstar"])}
@@ -380,9 +346,7 @@ def parse_log(ref):
 
 
 def table(ref, outdir):
-    """Print port, reference and relative difference for every quantity of ``reference.log``.
-
-    The rollout losses are multiplied by :func:`julia_loss_scale` (1 for ``full``)."""
+    """Print port, reference and relative difference for every quantity of ``reference.log``."""
     log = parse_log(ref)
     load = lambda name: json.loads((outdir / f"{name}.json").read_text())
     chk = load("checks")
@@ -400,31 +364,26 @@ def table(ref, outdir):
     print("| quantity | port | reference | rel. diff |\n|---|---|---|---|")
     for pattern, ks in ROLLOUT_KS.items():
         r = log[pattern]
-        scale = julia_loss_scale(ref, pattern)
         line(f"{pattern} background state", chk[pattern]["background_state"], r["background_state"])
         rows(f"{pattern} oracle", chk[pattern]["oracle"], r["oracle"])
         for k in ks:
             for suffix, label in (("", ""), ("_julia_first_step", " [Julia's first step]")):
-                fit = load(f"rollout_{pattern}_{k}{suffix}")
-                fit |= {key: fit[key] * scale for key in ("train", "val")}
-                rows(f"{pattern} k={k}{label}", fit, r[f"k{k}"])
-        for suffix, label in (("", ""), ("_current_background", " [Julia's sweep]")):
-            e = load(f"em0_{pattern}{suffix}")
-            for i, s in enumerate((1, 10, 50)):
-                line(f"{pattern} EM0{label} defect, sweep {s}", e["trace"][s - 1][1], r["sweeps"]["defect"][i])
-                line(f"{pattern} EM0{label} w_rel, sweep {s}", e["trace"][s - 1][0], r["sweeps"]["w"][i])
-            rows(f"{pattern} EM0{label}", e, r["em0"])
-            for key in ("v_vs_julia", "c_vs_julia"):
-                print(f"| {pattern} EM0{label} {key} (relative error of the array) | | | {e[key]:.1e} |")
+                rows(f"{pattern} k={k}{label}", load(f"rollout_{pattern}_{k}{suffix}"), r[f"k{k}"])
+        e = load(f"em0_{pattern}")
+        for i, s in enumerate((1, 10, 50)):
+            line(f"{pattern} EM0 defect, sweep {s}", e["trace"][s - 1][1], r["sweeps"]["defect"][i])
+            line(f"{pattern} EM0 w_rel, sweep {s}", e["trace"][s - 1][0], r["sweeps"]["w"][i])
+        rows(f"{pattern} EM0", e, r["em0"])
+        for key in ("v_vs_julia", "c_vs_julia"):
+            print(f"| {pattern} EM0 {key} (relative error of the array) | | | {e[key]:.1e} |")
 
 
 def stage_commands():
-    """The arguments of every stage: EM0, the rollouts and the checks, and the EM0 and rollout stages with
-    the diagnostic flags that each remove a known difference between the codes."""
+    """The arguments of every stage: EM0, the rollouts, the checks, and the rollouts again with Julia's
+    first L-BFGS step (the one known difference between the codes)."""
     em0s = [["em0", p] for p in ROLLOUT_KS]
     rollouts = [["rollout", p, str(k)] for k in (256, 64, 16, 4, 1) for p in ROLLOUT_KS if k in ROLLOUT_KS[p]]
-    return (em0s + [[*cmd, "--current-background"] for cmd in em0s] + rollouts + [["checks"]]
-            + [[*cmd, "--julia-first-step"] for cmd in rollouts])
+    return em0s + rollouts + [["checks"]] + [[*cmd, "--julia-first-step"] for cmd in rollouts]
 
 
 def stage_name(cmd):
@@ -463,8 +422,6 @@ def main():
     ap.add_argument("--out", required=True, type=pathlib.Path)
     ap.add_argument("--jobs", type=int, default=4, help="all: stages run at the same time")
     ap.add_argument("--tol", type=float, default=1e-13, help="block CG tolerance (the reference solves densely)")
-    ap.add_argument("--current-background", action="store_true",
-                    help="em0: sweep as lsr_field! does (diagnostic; not the port's sweep)")
     ap.add_argument("--julia-first-step", action="store_true",
                     help="rollout: scale the first L-BFGS step as lbfgs! does (diagnostic; not the port's step)")
     args = ap.parse_args()
@@ -482,8 +439,8 @@ def main():
         res = rollout(ref, args.pattern, args.k, args.julia_first_step)
         cmd += [args.pattern, str(args.k)] + ["julia-first-step"] * args.julia_first_step
     else:
-        res = em0(ref, args.pattern, args.tol, args.current_background)
-        cmd += [args.pattern] + ["current-background"] * args.current_background
+        res = em0(ref, args.pattern, args.tol)
+        cmd += [args.pattern]
     name = stage_name(cmd)
     (args.out / f"{name}.json").write_text(json.dumps(res, indent=1))
 

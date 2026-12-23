@@ -19,7 +19,7 @@ from typing import Callable, List, Optional
 import numpy as np
 
 from .interfaces import Observations, Stepper, observed
-from .lsr import ProjectionOptions, ProjectionPrior, projection_lsr
+from .lsr import ProjectionOptions, ProjectionPrior, lsr_field
 from .objectives import data_interval, field_fit_loss, field_targets
 from .optim import LBFGSResult, lbfgs
 
@@ -62,7 +62,7 @@ def field_inversion(psi: Stepper, obs: Observations, background: np.ndarray, opt
     """
     v = background.copy()
     c = np.zeros((obs.n, v.shape[1]))
-    trace = projection_lsr(psi, obs, v, c, opts, prior=prior, data_interval=data_interval(obs), onsweep=onsweep)
+    trace = lsr_field(psi, obs, v, c, opts, prior=prior, data_interval=data_interval(obs), onsweep=onsweep)
     return v, c, trace
 
 

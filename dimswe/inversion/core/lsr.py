@@ -1,7 +1,7 @@
-"""LSR block sweeps for field inversion, matrix free.
+"""LSR and block Gauss–Seidel sweeps for field inversion, matrix free.
 
-Based on LSRMGinT.jl ``src/pde/lsr_field_pde.jl`` (``lsr_field!`` with the ``:shoot`` block
-solve) to the protocols of :mod:`.interfaces`, with two generalisations: the step is a
+Based on LSRMGinT.jl ``src/pde/lsr_field_pde.jl`` (``lsr_field!`` and ``field_bgs!`` with the
+``:shoot`` block solve) to the protocols of :mod:`.interfaces`, with two generalisations: the step is a
 whole ``Φ_θ`` (its linearisation ``∂Φ/∂v`` replaces ``Ψ' + h N_x'``), and the field prior
 is a mass-matrix norm.
 
@@ -18,9 +18,11 @@ their end points). Each block takes one Gauss–Newton step of its own sub-probl
 neighbours frozen and coupled through their multipliers; red blocks first, then black
 (``order="rbr"`` adds a second red pass). Blocks of one colour are independent.
 
-Projection LSR (the EM0 E-step) is the alternating projection of the LSR paper instead (Alg. 4.2):
-every block is centred on the states and fields it starts from and no multipliers are passed; see
-:func:`projection_sweep`.
+This is block Gauss–Seidel on a fixed problem (:func:`field_bgs_sweep`, LSRMGinT ``field_bgs!``).
+
+LSR (the EM0 E-step, :func:`lsr_field`, LSRMGinT ``lsr_field!``) is the alternating projection of the
+LSR paper instead (Alg. 4.2): every block is centred on the states and fields it starts from and no
+multipliers are passed; see :func:`lsr_field_sweep`.
 """
 
 from __future__ import annotations
@@ -52,12 +54,12 @@ def trapezoid_weights(n: int) -> np.ndarray:
     return w
 
 
-def projection_precisions(stepper: Stepper, obs: Observations, ws: float, nu: float) -> List[np.ndarray]:
+def projection_precisions(stepper: Stepper, obs: Observations, ws: float) -> List[np.ndarray]:
     """The proximal metric of projection LSR, one diagonal per point.
 
-    ``G_j = wb_j · m ∘ (ν² + 1 + (ws − 1) mask_j)``, ``m`` the lumped mass and ``mask_j`` the
+    ``G_j = wb_j · m ∘ (1 + (ws − 1) mask_j)``, ``m`` the lumped mass and ``mask_j`` the
     observed degrees of freedom: weight ``ws`` on the observed values at observed points and
-    1 elsewhere, plus the ``ν²`` background term. With ``m = 1`` and a site selection this is
+    1 elsewhere. With ``m = 1`` and a site selection this is
     the metric of mlparareal ``em_l96_lib.jl`` (``norm_weights`` with ``obs = v``).
     """
     m = stepper.space.mass_diag()
@@ -66,7 +68,7 @@ def projection_precisions(stepper: Stepper, obs: Observations, ws: float, nu: fl
     for j in range(obs.n + 1):
         mask = obs.mask(j)
         s = np.ones_like(m) if mask is None else 1.0 + (ws - 1.0) * mask
-        out.append(wb[j] * m * (nu**2 + s))
+        out.append(wb[j] * m * s)
     return out
 
 
@@ -206,12 +208,12 @@ def block_colours(n: int, block: int, order: str = "rb") -> List[List[int]]:
     raise ValueError(f"order {order!r}")
 
 
-def lsr_field_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, *, ref: np.ndarray, chat: np.ndarray,
+def field_bgs_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, *, ref: np.ndarray, chat: np.ndarray,
                     G: Sequence[np.ndarray], Wc, block: int, lam: Optional[np.ndarray] = None,
                     field_mask: Optional[np.ndarray] = None, field_op: Optional[Callable] = None,
                     field_op_diag: Optional[np.ndarray] = None, order: str = "rb", tol: float = 1e-10,
                     maxiter: int = 500) -> np.ndarray:
-    """One red-black sweep of LSR block solves on the field problem (module docstring).
+    """One red-black block Gauss–Seidel sweep on the fixed field problem (module docstring).
 
     Updates ``v`` (``(n+1, N)``) and ``c`` (``(n, N)``) in place and returns the multipliers
     ``lam`` (``(n, N)``, dual; pass them back to continue with the same anchors). The field
@@ -234,8 +236,8 @@ def lsr_field_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, *, ref: np.n
     return lam
 
 
-def projection_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, prior: ProjectionPrior, *, block: int,
-                     order: str = "rb", tol: float = 1e-10, maxiter: int = 500) -> None:
+def lsr_field_sweep(stepper: Stepper, v: np.ndarray, c: np.ndarray, prior: ProjectionPrior, *, block: int,
+                    order: str = "rb", tol: float = 1e-10, maxiter: int = 500) -> None:
     """One sweep of alternating projections (LSR paper Alg. 4.2, with the field ``c`` as the correction), in place.
 
     Each block ``v_0..v_L``, ``c_0..c_{L-1}`` moves to the closest point of its linearised dynamics,
@@ -306,14 +308,13 @@ class ProjectionOptions:
 
     ``sweeps``: projection sweeps; ``block``: steps per block (0: the data interval);
     ``order``: ``"rb"``/``"rbr"``; ``tol``/``maxiter``: the block CG (a loose tolerance changes
-    the limit of projection LSR, see LSRMGinT ``lsr_field!``). ``w``, ``ws``, ``nu``: the scalar
+    the limit of projection LSR, see LSRMGinT ``lsr_field!``). ``w``, ``ws``: the scalar
     prior of mlparareal ``em_l96_lib.EStep`` (:func:`scalar_prior`), used when no
     :class:`ProjectionPrior` is given.
     """
 
     w: float = 3.0
     ws: float = 10.0
-    nu: float = 0.1
     sweeps: int = 10
     block: int = 0
     order: str = "rb"
@@ -336,11 +337,11 @@ class ProjectionPrior:
 
 def scalar_prior(stepper: Stepper, obs: Observations, opts: ProjectionOptions) -> ProjectionPrior:
     """The L96 study's prior: :func:`projection_precisions` and ``W_c = (w h)² / n``."""
-    return ProjectionPrior(projection_precisions(stepper, obs, opts.ws, opts.nu), (opts.w * stepper.h) ** 2 / obs.n)
+    return ProjectionPrior(projection_precisions(stepper, obs, opts.ws), (opts.w * stepper.h) ** 2 / obs.n)
 
 
 def wiener_prior(stepper: Stepper, obs: Observations, *, sigma_obs: np.ndarray, sigma_bg: np.ndarray,
-                 sigma_c: np.ndarray, nu: float = 0.0) -> ProjectionPrior:
+                 sigma_c: np.ndarray) -> ProjectionPrior:
     """The prior for which converged projection LSR is the Wiener filter of the background defect.
 
     mlparareal ``experiments/lsrtheta/NOTE_LSR_FILTER.md``: the converged field is the filter
@@ -368,7 +369,7 @@ def wiener_prior(stepper: Stepper, obs: Observations, *, sigma_obs: np.ndarray, 
         p = 1.0 / sigma_bg**2
         if mask is not None:
             p = np.where(mask > 0, 1.0 / sigma_obs**2, p)
-        G.append(wb[j] * m * (p + nu**2 / sigma_bg**2))
+        G.append(wb[j] * m * p)
     has_field = sigma_c > 0
     Wc = np.where(has_field, 1.0 / np.where(has_field, sigma_c, 1.0) ** 2, 0.0) / obs.n    # w_N² / n
     return ProjectionPrior(G, Wc, None if has_field.all() else has_field.astype(float))
@@ -436,12 +437,12 @@ def defect_rms(stepper: Stepper, v: np.ndarray, c: np.ndarray) -> float:
     return float(np.sqrt(tot / c.shape[0]))
 
 
-def projection_lsr(stepper: Stepper, obs: Observations, v: np.ndarray, c: np.ndarray,
-                   opts: ProjectionOptions, *, prior: Optional[ProjectionPrior] = None, data_interval: int = 1,
-                   onsweep: Optional[Callable[[int, np.ndarray, np.ndarray], None]] = None):
+def lsr_field(stepper: Stepper, obs: Observations, v: np.ndarray, c: np.ndarray,
+              opts: ProjectionOptions, *, prior: Optional[ProjectionPrior] = None, data_interval: int = 1,
+              onsweep: Optional[Callable[[int, np.ndarray, np.ndarray], None]] = None):
     """Projection-LSR sweeps from ``(v, c)``, in place; returns the defect RMS per sweep.
 
-    Each :func:`projection_sweep` is centred on the current iterate, so the data enter only through
+    Each :func:`lsr_field_sweep` is centred on the current iterate, so the data enter only through
     the start (``v`` remapped to the observations) and the metric's weights: for linear dynamics and
     exact block solves the sweeps converge to the projection of the start onto the dynamics in the
     prior's metric (NOTE_LSR_FILTER.md Lemma 1). ``prior`` defaults to :func:`scalar_prior`.
@@ -450,7 +451,7 @@ def projection_lsr(stepper: Stepper, obs: Observations, v: np.ndarray, c: np.nda
     prior = prior or scalar_prior(stepper, obs, opts)
     trace = []
     for s in range(opts.sweeps):
-        projection_sweep(stepper, v, c, prior, block=block, order=opts.order, tol=opts.tol, maxiter=opts.maxiter)
+        lsr_field_sweep(stepper, v, c, prior, block=block, order=opts.order, tol=opts.tol, maxiter=opts.maxiter)
         trace.append(defect_rms(stepper, v, c))
         if onsweep is not None:
             onsweep(s, v, c)
