@@ -21,12 +21,12 @@
 # 12×12 grid for 40 steps with initial Qv at VAPOUR × saturation: 1.07 starts rain at step 5 and
 # it is above 1 % of its peak in 29 of the 40 steps (on 6×6, 1.06 starts it at step 8; the onset
 # is sensitive: 1.06 on 12×12 waits until step 34, 1.08 rains from step 2). Fully observed in
-# space and time with noise NOISE times each field's climatological RMS. Training uses the whole
+# space and time with noise NOISE times each field's spread (NOISE_SCALE=rms: its RMS). Training uses the whole
 # window (the first TRAIN fraction trains, the rest is held out); the LSR checks (reference,
 # cgcap) use a short window of LSR_NSTEPS steps after LSR_SPINUP steps, inside the rain. SEED sets
 # the noise realisation and θ0 together.
 #
-#   CFG=workflows/examples/fieldinv_rain_active.cfg NX=12 VAPOUR=1.07 NOISE=0.01
+#   CFG=workflows/examples/fieldinv_rain_active.cfg NX=12 VAPOUR=1.07 NOISE=0.05 NOISE_SCALE=std
 #   NSTEPS=40 TRAIN=0.5 LSR_SPINUP=10 LSR_NSTEPS=8 LSR_SEED=0
 #   OBS_FIELDS=all OBS_STRIDE=1 OBS_EVERY=1
 #   SWEEPS=10 CAPS="2 3 5 10 20 500" CAP=5 REFERENCE=2 REFERENCE_MAXITER=2000
@@ -44,7 +44,7 @@ set -euo pipefail
 stage=${1:?usage: bash workflows/fieldinv_study.sh <reference|cgcap|train|summary|all> [out-root]}
 root=${2:-runs/fieldinv}
 
-: "${CFG:=workflows/examples/fieldinv_rain_active.cfg}" "${NX:=12}" "${VAPOUR:=1.07}" "${NOISE:=0.01}"
+: "${CFG:=workflows/examples/fieldinv_rain_active.cfg}" "${NX:=12}" "${VAPOUR:=1.07}" "${NOISE:=0.05}" "${NOISE_SCALE:=std}"
 : "${NSTEPS:=40}" "${TRAIN:=0.5}" "${LSR_SPINUP:=10}" "${LSR_NSTEPS:=8}" "${LSR_SEED:=0}"
 : "${OBS_FIELDS:=all}" "${OBS_STRIDE:=1}" "${OBS_EVERY:=1}"
 : "${SWEEPS:=10}" "${CAPS:=2 3 5 10 20 500}" "${CAP:=5}" "${REFERENCE:=2}" "${REFERENCE_MAXITER:=2000}"
@@ -76,13 +76,16 @@ try:
 except Exception as exc:
     sys.exit("fieldinv_study.sh: %s cannot import Firedrake and the inversion backend (%s: %s). Activate the "
              "Firedrake environment, or set VENV (or DIMSWE_VENV) to it." % (sys.executable, type(exc).__name__, exc))
-print("using %s (Python %s, Firedrake found)" % (sys.executable, sys.version.split()[0]))
+import os
+print("using %s (Python %s, Firedrake found; OMP_NUM_THREADS=%s OPENBLAS_NUM_THREADS=%s MKL_NUM_THREADS=%s)"
+      % (sys.executable, sys.version.split()[0], os.environ.get("OMP_NUM_THREADS"),
+         os.environ.get("OPENBLAS_NUM_THREADS"), os.environ.get("MKL_NUM_THREADS")))
 PYCHECK
 then
   exit 1
 fi
 
-common=(--cfg "$CFG" --vapour-loading "$VAPOUR" --noise "$NOISE"
+common=(--cfg "$CFG" --vapour-loading "$VAPOUR" --noise "$NOISE" --noise-scale "$NOISE_SCALE"
         --obs-fields "$OBS_FIELDS" --obs-stride "$OBS_STRIDE" --obs-every "$OBS_EVERY")
 if [ -n "$NX" ]; then common+=(--nx "$NX"); fi
 train_window="--nsteps $NSTEPS --train $TRAIN"

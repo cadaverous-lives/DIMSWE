@@ -2,7 +2,7 @@
 
 Twin experiment: the truth is the model with its analytical moist physics, run from the cfg's
 initial condition after ``--spinup`` steps; the data are nodal values of ``--obs-fields`` every
-``--obs-every`` steps with noise ``--noise`` times each field's climatological RMS. The learned model replaces the moist
+``--obs-every`` steps with noise ``--noise`` times each field's spread. The learned model replaces the moist
 child by a closure of setup ``A``, ``B`` or ``C`` (``dimswe.inversion.backends.closures``).
 
 * ``--method rollout``: k-step rollouts from the background at data times, scored at the
@@ -71,9 +71,10 @@ def make_problem(args):
         args.obs_fields = ",".join(space.slices)
     idx = fb.field_dofs(space, args.obs_fields.split(","), args.obs_stride)
     # noise and weights per observed field: σ_f = noise · scale_f, ω = (1/σ_f)², σ = 1, with scale_f
-    # the field's climatological magnitude (mass-weighted RMS over the window; --noise-scale std: its
-    # spread). A field absent from the window (rain before onset) gets the scale of the rain
-    # threshold times the mean depth, so that its weight stays finite
+    # the field's spread (standard deviation of its dof values over the window), since sensor
+    # errors are absolute and do not grow with a field's mean (--noise-scale rms: its climatological
+    # magnitude, the mass-weighted RMS). A field that is zero over the whole window gets a fixed
+    # scale instead (below)
     m = space.mass_diag()
     sig = np.empty(idx.size)
     for f in args.obs_fields.split(","):
@@ -83,8 +84,11 @@ def make_problem(args):
             scale = np.sqrt(np.mean(traj[:, s] ** 2 @ m[s]) / m[s].sum())
         else:
             scale = traj[:, s].std()
-        floor = k.qprecip * np.abs(traj[:, space.slices["h"]]).mean() if f in ("Qc", "Qr") else 1e-30
-        sig[sel] = args.noise * max(scale, floor)
+        if scale <= 0.0:
+            # a field absent from the whole window (rain before onset): the scale of the rain
+            # threshold, h q_precip, so that its weight stays finite
+            scale = k.qprecip * np.abs(traj[:, space.slices["h"]]).mean() if f in ("Qc", "Qr") else 1.0
+        sig[sel] = args.noise * scale
     noise = sig * rng.standard_normal((args.nsteps + 1, idx.size))
     obs = fb.NodalObservations.from_trajectory(traj, idx, args.obs_every, noise, sigma=1.0)
     obs.w = 1.0 / sig**2
@@ -433,9 +437,9 @@ def parse_args(argv=None):
     p.add_argument("--obs-fields", default="h,Qv", help="comma-separated fields, or 'all'")
     p.add_argument("--obs-stride", type=int, default=2)
     p.add_argument("--obs-every", type=int, default=2)
-    p.add_argument("--noise", type=float, default=0.01, help="noise relative to each field's scale")
-    p.add_argument("--noise-scale", choices=["rms", "std"], default="rms",
-                   help="field scale of the noise: climatological RMS (default) or spread")
+    p.add_argument("--noise", type=float, default=0.05, help="noise relative to each field's scale")
+    p.add_argument("--noise-scale", choices=["std", "rms"], default="std",
+                   help="field scale of the noise: its spread (default) or its climatological RMS")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--hidden", type=int, nargs="+", default=[32, 32])
     p.add_argument("--activation", default="tanh", choices=["tanh", "silu"])

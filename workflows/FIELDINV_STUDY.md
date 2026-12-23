@@ -41,7 +41,28 @@ DIMSWE_VENV=/path/to/venv-firedrake bash workflows/fieldinv_study.sh all runs/fi
 source /path/to/venv-firedrake/bin/activate && bash workflows/fieldinv_study.sh all runs/fieldinv
 ```
 
-The first lines of `runs/fieldinv.log` name the environment and interpreter in use.
+The first lines of `runs/fieldinv.log` name the environment and interpreter in use, and the
+thread settings the interpreter sees (all should be 1).
+
+### With an Apptainer image of Firedrake
+
+`PYTHON` may be a wrapper that runs the image's `python3`, for example `~/bin/fdpython`:
+
+```sh
+#!/bin/sh
+exec apptainer exec ~/firedrake.sif python3 "$@"
+```
+
+Apptainer passes the environment through by default (do not add `--cleanenv`, or the thread
+settings stay outside), binds `$HOME`, `/tmp` and the working directory, and each run is one
+`apptainer exec` with one Python process. Firedrake's kernel caches go to `/tmp` and `~/.cache`,
+which are writable. Launch from the DIMSWE checkout with no venv:
+
+```bash
+cd ~/DIMSWE    # the checkout of claude/project-thread-pxz52v
+PYTHON=~/bin/fdpython VENV=none nohup bash workflows/fieldinv_study.sh all runs/fieldinv > runs/fieldinv.log 2>&1 &
+head -3 runs/fieldinv.log    # "using /usr/bin/python3 (... Firedrake found; OMP_NUM_THREADS=1 ...)"
+```
 
 ## Launch
 
@@ -93,7 +114,7 @@ SETUPS="A B C" SEEDS="0 1 2 3 4 5 6 7" KS="1 2 4 8" CAPS="1 2 3 5 10 20 500" JOB
 ```
 
 That is 8 E-steps, 96 rollouts and 24 EM0 fits, at most 104 at once. Several studies can run side
-by side in different out-roots (for example `NOISE=0.003` and `NOISE=0.03`), as long as the sum
+by side in different out-roots (for example `NOISE=0.01` and `NOISE=0.1`; the default is 5 % of each field's spread, `NOISE_SCALE=rms` scales by the RMS instead), as long as the sum
 of their `JOBS` stays within the budget. Arjun's full case (64×64, 160 steps) is ~25× the work per
 run: `NX=64 VAPOUR=1.06 NSTEPS=160 LSR_SPINUP=60`; check one rollout's progress in its log before
 launching a wide sweep of it, since its rollouts may take a few days and the limit is 72 hours.

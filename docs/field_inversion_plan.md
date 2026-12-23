@@ -32,11 +32,17 @@ Branch `claude/project-thread-pxz52v` (off `main`).
   on the sweep's start, red's multipliers passed to black) gives nearly the same numbers on this
   problem: 4.6e-6 / 1.9e-6 from the reference with exact solves, 1.2 % / 0.5 % with 5
   iterations, 44 % / 18 % with 2.
-* Study setup (`workflows/fieldinv_study.sh`): full observations with noise relative to each
-  field's climatological RMS (`--noise-scale rms`), on the rain-active double vortex of Arjun's
+* Study setup (`workflows/fieldinv_study.sh`): full observations with noise 5 % of each field's
+  spread (`--noise 0.05 --noise-scale std`, the defaults; sensor errors are absolute, so they are
+  set against how much a field varies, not its mean; a field that is zero over the whole window
+  gets the scale `h q_precip`), on the rain-active double vortex of Arjun's
   Test 2B (`workflows/examples/fieldinv_rain_active.cfg`, supersaturated start through
   `--vapour-loading`, since main's initial conditions stop at saturation). 12×12, 40 steps,
-  loading 1.07: rain from step 5, above 1 % of its peak in 29 of 40 steps.
+  loading 1.07: rain from step 5, above 1 % of its peak in 29 of 40 steps. At 5 % noise the moist
+  child's increment per step, over the noise, is 0.29 (S), 1.5 (Qv), 22 (Qc) and 0.35 (Qr) in RMS
+  over the 20 training steps, so per step the field is noise-dominated in S and Qr; summed over
+  the training samples (√n · SNR ≥ 37 in every moist field, against 1.3k closure parameters) the
+  closure stays identifiable.
 * Not yet: `lsr_estep` (GN preconditioner) and joint GN–Krylov; MPI; band-limited field
   projection (NOTE_LSR_FILTER.md Sec. 9); the pyhommexx backend.
 
